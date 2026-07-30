@@ -11,7 +11,7 @@
     <link rel="apple-touch-icon" href="./accounting-touch-icon.png">
     <link rel="icon" type="image/png" sizes="192x192" href="./accounting-icon-192.png">
     <link rel="manifest" href="./accounting.webmanifest">
-    <link rel="stylesheet" href="./styles.css">
+    <link rel="stylesheet" href="./styles.css?v=20260730_multi_enrollment">
   </head>
   <body>
     <section class="login-gate" id="loginGate">
@@ -412,6 +412,10 @@
             <summary>新生／加科入班（一次完成名單、收款與計薪生效日）</summary>
             <form class="form-grid compact-form workflow-form" id="quickEnrollmentForm">
               <label>
+                <span>先搜尋姓名／學校</span>
+                <input id="quickEnrollmentStudentSearch" type="search" autocomplete="off" placeholder="輸入兩個字就能縮小名單">
+              </label>
+              <label>
                 <span>已有學生</span>
                 <select name="studentId" id="quickEnrollmentStudent"><option value="">＋ 新增學生</option></select>
               </label>
@@ -436,17 +440,22 @@
                 <input name="parentPhone" inputmode="tel" autocomplete="off">
               </label>
               <label>
-                <span>課程／科目</span>
-                <select name="courseId" id="quickEnrollmentCourse" required></select>
+                <span>學費分攤方式</span>
+                <select name="pricingMode" id="quickEnrollmentPricingMode">
+                  <option value="general_current">一般 21,600 制（自動合報分攤）</option>
+                  <option value="manual">特殊套餐／逐科人工確認</option>
+                </select>
               </label>
-              <label>
-                <span>這一科學費</span>
-                <input name="tuitionAmount" inputmode="numeric" required placeholder="例：21600">
-              </label>
-              <label>
-                <span>學生第一堂（當天起計人數）</span>
-                <input name="firstClassDate" type="date" required>
-              </label>
+              <div class="wide quick-enrollment-picker">
+                <div class="quick-enrollment-picker-heading">
+                  <div>
+                    <strong>本次報名科目</strong>
+                    <p class="muted compact-note">可一次勾多科；每科收入與第一堂都能個別修改。</p>
+                  </div>
+                  <button class="ghost" id="quickEnrollmentApplyPackage" type="button">重新套用一般合報</button>
+                </div>
+                <div class="quick-enrollment-course-grid" id="quickEnrollmentCourses"></div>
+              </div>
               <label>
                 <span>匯款／繳費日</span>
                 <input name="paymentDate" type="date">
@@ -461,7 +470,7 @@
               </label>
               <div class="wide" id="quickEnrollmentSummary"></div>
               <div class="actions wide">
-                <button class="primary" type="submit">確認入班並同步老師名單</button>
+                <button class="primary" type="submit">一次確認全部科目並同步老師名單</button>
               </div>
             </form>
           </details>
@@ -1958,6 +1967,6 @@
       </tr>
     </template>
 
-    <script type="module" src="./js/app.mjs"></script>
+    <script type="module" src="./js/app.mjs?v=20260730_multi_enrollment"></script>
   </body>
 </html>

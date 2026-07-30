@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { calculateTuitionAllocation } from '../public/js/pricing.mjs';
+import { validateQuickEnrollmentCourseRows } from '../public/js/quick-enrollment.mjs';
 import {
   buildSessionHeadcountRows,
   effectiveSessionsForEvents,
@@ -40,6 +41,35 @@ test('current three-subject package splits to 20600 each', () => {
     { biology: 20600, chemistry: 20600, physics: 20600 }
   );
   assert.equal(result.rows.reduce((sum, row) => sum + row.builtInPackageDiscount, 0), 3000);
+});
+
+test('current four-course onboarding allocation splits to 20350 each', () => {
+  const result = calculateTuitionAllocation({
+    pricingVersion: 'current_21600_24',
+    courses: ['course-a', 'course-b', 'course-c', 'course-d']
+  });
+
+  assert.equal(result.totals.expectedRevenue, 81400);
+  assert.deepEqual(result.rows.map((row) => row.revenueAmount), [20350, 20350, 20350, 20350]);
+});
+
+test('multi-course onboarding validates each tuition amount and first class date', () => {
+  const result = validateQuickEnrollmentCourseRows([
+    { courseId: 'math', courseName: '數學', tuitionAmount: '21,100', firstClassDate: '2026-08-01' },
+    { courseId: 'english', courseName: '英文', tuitionAmount: 21100, firstClassDate: '2026-08-02' }
+  ]);
+
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.totalTuition, 42200);
+});
+
+test('multi-course onboarding rejects missing date and non-positive allocation', () => {
+  const result = validateQuickEnrollmentCourseRows([
+    { courseId: 'math', courseName: '數學', tuitionAmount: 0, firstClassDate: '' }
+  ]);
+
+  assert.match(result.errors.join('\n'), /實際收入必須大於 0/);
+  assert.match(result.errors.join('\n'), /必須填學生第一堂日期/);
 });
 
 test('legacy two-subject package splits to 16300 each', () => {

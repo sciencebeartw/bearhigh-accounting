@@ -43,6 +43,7 @@ import {
   payrollRuleLabel,
   resolvePayrollRule
 } from './payroll-rules.mjs';
+import { validateQuickEnrollmentCourseRows } from './quick-enrollment.mjs';
 
 const storageKey = 'bearhigh.accounting.v1';
 const accountingRoot = 'accounting';
@@ -128,8 +129,11 @@ const elements = {
   classTransferSummary: document.querySelector('#classTransferSummary'),
   quickEnrollmentForm: document.querySelector('#quickEnrollmentForm'),
   quickEnrollmentStudent: document.querySelector('#quickEnrollmentStudent'),
+  quickEnrollmentStudentSearch: document.querySelector('#quickEnrollmentStudentSearch'),
   quickEnrollmentCohort: document.querySelector('#quickEnrollmentCohort'),
-  quickEnrollmentCourse: document.querySelector('#quickEnrollmentCourse'),
+  quickEnrollmentCourses: document.querySelector('#quickEnrollmentCourses'),
+  quickEnrollmentPricingMode: document.querySelector('#quickEnrollmentPricingMode'),
+  quickEnrollmentApplyPackage: document.querySelector('#quickEnrollmentApplyPackage'),
   quickEnrollmentSummary: document.querySelector('#quickEnrollmentSummary'),
   cleanPayrollMonth: document.querySelector('#cleanPayrollMonth'),
   cleanPayrollRows: document.querySelector('#cleanPayrollRows'),
@@ -1789,17 +1793,131 @@ function renderCleanMovementLedger() {
     : emptyRow(7);
 }
 
-function syncQuickEnrollmentFormOptions(students = getStudents()) {
-  if (!elements.quickEnrollmentForm) return;
+function quickEnrollmentCourseDraft() {
+  const draft = new Map();
+  for (const card of elements.quickEnrollmentCourses?.querySelectorAll('[data-quick-course-id]') || []) {
+    const courseId = card.dataset.quickCourseId || '';
+    draft.set(courseId, {
+      selected: Boolean(card.querySelector('input[name="courseIds"]')?.checked),
+      tuitionAmount: card.querySelector('[data-quick-tuition]')?.value || '',
+      firstClassDate: card.querySelector('[data-quick-first-class]')?.value || ''
+    });
+  }
+  return draft;
+}
+
+function quickEnrollmentTeacherText(course) {
+  const instructor = course.instructorName || course.teacherName || '未指定授課老師';
+  const payee = course.payrollPayeeName || course.teacherName || instructor;
+  return instructor === payee ? `授課／薪資 ${instructor}` : `授課 ${instructor}／薪資 ${payee}`;
+}
+
+function renderQuickEnrollmentCourseCards(courses, draft = new Map()) {
+  if (!elements.quickEnrollmentCourses) return;
+  const studentId = elements.quickEnrollmentStudent?.value || '';
+  const activeCourseIds = new Set((state.manualCourseEnrollments || [])
+    .filter((row) => row.studentId === studentId && !['archived', 'withdrawn'].includes(row.status))
+    .map((row) => row.courseId));
+  elements.quickEnrollmentCourses.innerHTML = courses.length ? courses.map((course) => {
+    const saved = draft.get(course.id) || {};
+    const alreadyEnrolled = activeCourseIds.has(course.id);
+    const selected = Boolean(saved.selected) && !alreadyEnrolled;
+    const tuitionAmount = saved.tuitionAmount || course.defaultTuition || 21600;
+    const firstClassDate = saved.firstClassDate || course.firstSessionDate || '';
+    return `
+      <article class="quick-enrollment-course-card${selected ? ' is-selected' : ''}${alreadyEnrolled ? ' is-disabled' : ''}" data-quick-course-id="${escapeHtml(course.id)}">
+        <label class="quick-enrollment-course-check">
+          <input type="checkbox" name="courseIds" value="${escapeHtml(course.id)}"${selected ? ' checked' : ''}${alreadyEnrolled ? ' disabled' : ''}>
+          <span>
+            <strong>${escapeHtml([course.term, course.courseName].filter(Boolean).join('｜'))}</strong>
+            <span class="quick-enrollment-course-meta">${escapeHtml(quickEnrollmentTeacherText(course))}｜${formatMoney(course.sessionCount || 24)} 堂${alreadyEnrolled ? '｜已在名單' : ''}</span>
+          </span>
+        </label>
+        <div class="quick-enrollment-course-fields">
+          <label><span>這科實際收入</span><input data-quick-tuition inputmode="numeric" value="${escapeHtml(tuitionAmount)}"${alreadyEnrolled ? ' disabled' : ''}></label>
+          <label><span>學生第一堂</span><input data-quick-first-class type="date" value="${escapeHtml(firstClassDate)}"${alreadyEnrolled ? ' disabled' : ''}></label>
+        </div>
+      </article>`;
+  }).join('') : '<div class="notice-line warning">這個年級尚無課程主檔，請先到「課程與名單」建立課程。</div>';
+}
+
+function quickEnrollmentCourseRowsFromForm() {
+  const courses = manualCoursesById();
+  return Array.from(elements.quickEnrollmentCourses?.querySelectorAll('input[name="courseIds"]:checked') || []).map((input) => {
+    const card = input.closest('[data-quick-course-id]');
+    const course = courses.get(input.value);
+    return {
+      courseId: input.value,
+      courseName: course?.courseName || input.value,
+      course,
+      tuitionAmount: card?.querySelector('[data-quick-tuition]')?.value || '',
+      firstClassDate: card?.querySelector('[data-quick-first-class]')?.value || ''
+    };
+  });
+}
+
+function applyQuickEnrollmentGeneralPackage() {
+  const rows = quickEnrollmentCourseRowsFromForm();
+  if (!rows.length) {
+    renderQuickEnrollmentPreview();
+    return;
+  }
+  const allocation = calculateTuitionAllocation({
+    pricingVersion: 'current_21600_24',
+    courses: rows.map((row) => row.courseId)
+  });
+  const amountByCourse = new Map(allocation.rows.map((row) => [row.courseId, row.revenueAmount]));
+  for (const row of rows) {
+    const card = elements.quickEnrollmentCourses.querySelector(`[data-quick-course-id="${CSS.escape(row.courseId)}"]`);
+    const input = card?.querySelector('[data-quick-tuition]');
+    if (input) input.value = amountByCourse.get(row.courseId) || '';
+  }
+  renderQuickEnrollmentPreview();
+}
+
+function renderQuickEnrollmentPreview() {
+  if (!elements.quickEnrollmentSummary) return;
+  const selectedRows = quickEnrollmentCourseRowsFromForm();
+  if (!selectedRows.length) {
+    elements.quickEnrollmentSummary.innerHTML = '<div class="notice-line">先勾選本次報名科目；系統會在這裡預覽各科收入、老師名單與計薪起算日。</div>';
+    return;
+  }
+  const validation = validateQuickEnrollmentCourseRows(selectedRows);
+  const teacherRows = validation.rows.map((row) => {
+    const course = row.course;
+    return `${course?.courseName || row.courseName}：${formatMoney(row.tuitionAmount)}｜${row.firstClassDate || '未填第一堂'}｜${quickEnrollmentTeacherText(course || {})}`;
+  });
+  const issues = validation.errors.length
+    ? `<div class="notice-line warning">${validation.errors.map(escapeHtml).join('<br>')}</div>`
+    : '';
+  elements.quickEnrollmentSummary.innerHTML = `
+    <div class="notice-line"><strong>本次 ${validation.rows.length} 科，共 ${formatMoney(validation.totalTuition)}</strong><br>${teacherRows.map(escapeHtml).join('<br>')}<br>送出後會一次更新各科名單、應收、收款與計薪異動。</div>
+    ${issues}`;
+}
+
+function syncQuickEnrollmentStudentOptions(students = getStudents()) {
   const selectedStudentId = elements.quickEnrollmentStudent.value;
-  const selectedCourseId = elements.quickEnrollmentCourse.value;
-  const selectedCohort = elements.quickEnrollmentCohort.value;
-  elements.quickEnrollmentStudent.innerHTML = '<option value="">＋ 新增學生</option>' + students
+  const keyword = normalizedCompareText(elements.quickEnrollmentStudentSearch?.value || '');
+  const visibleStudents = students
+    .filter((student) => !keyword || normalizedCompareText([
+      studentName(student), studentCohortLabel(student), studentSchool(student),
+      student.profile?.motherPhone, student.profile?.fatherPhone
+    ].filter(Boolean).join(' ')).includes(keyword))
     .slice()
-    .sort((a, b) => studentName(a).localeCompare(studentName(b), 'zh-Hant'))
+    .sort((a, b) => studentName(a).localeCompare(studentName(b), 'zh-Hant'));
+  const selectedStudent = students.find((student) => student.id === selectedStudentId);
+  if (selectedStudent && !visibleStudents.some((student) => student.id === selectedStudent.id)) visibleStudents.unshift(selectedStudent);
+  elements.quickEnrollmentStudent.innerHTML = '<option value="">＋ 新增學生</option>' + visibleStudents
     .map((student) => `<option value="${escapeHtml(student.id)}">${escapeHtml(studentName(student))}｜${escapeHtml(studentCohortLabel(student))}｜${escapeHtml(studentSchool(student) || '未填學校')}</option>`)
     .join('');
-  elements.quickEnrollmentStudent.value = students.some((student) => student.id === selectedStudentId) ? selectedStudentId : '';
+  elements.quickEnrollmentStudent.value = visibleStudents.some((student) => student.id === selectedStudentId) ? selectedStudentId : '';
+}
+
+function syncQuickEnrollmentFormOptions(students = getStudents(), { preserveCourses = true } = {}) {
+  if (!elements.quickEnrollmentForm) return;
+  const selectedCohort = elements.quickEnrollmentCohort.value;
+  const courseDraft = preserveCourses ? quickEnrollmentCourseDraft() : new Map();
+  syncQuickEnrollmentStudentOptions(students);
   elements.quickEnrollmentCohort.innerHTML = cleanCohortOptions()
     .map(([value, label]) => `<option value="${escapeHtml(value)}">${escapeHtml(label)}</option>`)
     .join('');
@@ -1815,10 +1933,8 @@ function syncQuickEnrollmentFormOptions(students = getStudents()) {
     !cohortKey || normalizedCompareText(course.cohort) === cohortKey
   ));
   const courses = cohortCourses.length ? cohortCourses : allCourses;
-  elements.quickEnrollmentCourse.innerHTML = courses.length
-    ? '<option value="">請選課程</option>' + courses.map((course) => `<option value="${escapeHtml(course.id)}">${escapeHtml([course.term, course.courseName, course.teacherName].filter(Boolean).join('｜'))}</option>`).join('')
-    : '<option value="">尚無課程主檔</option>';
-  elements.quickEnrollmentCourse.value = courses.some((course) => course.id === selectedCourseId) ? selectedCourseId : '';
+  renderQuickEnrollmentCourseCards(courses, courseDraft);
+  renderQuickEnrollmentPreview();
 }
 
 function classTransferCourseLabel(course) {
@@ -5913,31 +6029,67 @@ elements.classTransferForm?.addEventListener('submit', async (event) => {
 
 elements.quickEnrollmentStudent?.addEventListener('change', () => {
   fillQuickEnrollmentStudent(elements.quickEnrollmentStudent.value);
-  syncQuickEnrollmentFormOptions();
+  syncQuickEnrollmentFormOptions(getStudents(), { preserveCourses: false });
 });
 
-elements.quickEnrollmentCohort?.addEventListener('change', () => syncQuickEnrollmentFormOptions());
+elements.quickEnrollmentStudentSearch?.addEventListener('input', () => syncQuickEnrollmentStudentOptions());
 
-elements.quickEnrollmentCourse?.addEventListener('change', () => {
-  const course = manualCoursesById().get(elements.quickEnrollmentCourse.value);
-  if (!course) return;
-  const tuitionInput = elements.quickEnrollmentForm.elements.tuitionAmount;
-  if (!tuitionInput.value.trim()) tuitionInput.value = course.defaultTuition || '';
-  const firstClassInput = elements.quickEnrollmentForm.elements.firstClassDate;
-  if (!firstClassInput.value && course.firstSessionDate) firstClassInput.value = course.firstSessionDate;
-  elements.quickEnrollmentSummary.innerHTML = `<div class="notice-line">${escapeHtml(course.courseName)}｜${escapeHtml(course.teacherName || '未指定老師')}｜全期 ${formatMoney(course.sessionCount || 24)} 堂${course.firstSessionDate ? `｜課程第一堂 ${escapeHtml(course.firstSessionDate)}` : ''}</div>`;
+elements.quickEnrollmentCohort?.addEventListener('change', () => syncQuickEnrollmentFormOptions(getStudents(), { preserveCourses: false }));
+
+elements.quickEnrollmentCourses?.addEventListener('change', (event) => {
+  if (event.target.matches('input[name="courseIds"]')) {
+    event.target.closest('.quick-enrollment-course-card')?.classList.toggle('is-selected', event.target.checked);
+    if (elements.quickEnrollmentPricingMode?.value === 'general_current') {
+      applyQuickEnrollmentGeneralPackage();
+      return;
+    }
+  }
+  renderQuickEnrollmentPreview();
+});
+
+elements.quickEnrollmentCourses?.addEventListener('input', renderQuickEnrollmentPreview);
+
+elements.quickEnrollmentPricingMode?.addEventListener('change', () => {
+  if (elements.quickEnrollmentPricingMode.value === 'general_current') applyQuickEnrollmentGeneralPackage();
+  else renderQuickEnrollmentPreview();
+});
+
+elements.quickEnrollmentApplyPackage?.addEventListener('click', () => {
+  elements.quickEnrollmentPricingMode.value = 'general_current';
+  applyQuickEnrollmentGeneralPackage();
 });
 
 elements.quickEnrollmentForm?.addEventListener('submit', async (event) => {
   event.preventDefault();
   const data = Object.fromEntries(new FormData(elements.quickEnrollmentForm).entries());
-  const course = manualCoursesById().get(data.courseId);
-  const tuitionAmount = Math.max(0, Math.round(parseNumber(data.tuitionAmount)));
-  if (!course || !data.firstClassDate || tuitionAmount <= 0) return;
+  const validation = validateQuickEnrollmentCourseRows(quickEnrollmentCourseRowsFromForm());
+  if (validation.errors.length) {
+    elements.quickEnrollmentSummary.innerHTML = `<div class="notice-line warning">${validation.errors.map(escapeHtml).join('<br>')}</div>`;
+    return;
+  }
+  const courses = manualCoursesById();
+  const selectedCourses = validation.rows.map((row) => ({ ...row, course: courses.get(row.courseId) })).filter((row) => row.course);
+  if (selectedCourses.length !== validation.rows.length) {
+    elements.quickEnrollmentSummary.innerHTML = '<div class="notice-line warning">有課程主檔已不存在，請重新勾選科目。</div>';
+    return;
+  }
+  if (data.pricingMode === 'general_current' && selectedCourses.length > 4) {
+    elements.quickEnrollmentSummary.innerHTML = '<div class="notice-line warning">一般合報目前只確認到四科；五科以上請改用「特殊套餐／逐科人工確認」。</div>';
+    return;
+  }
 
   const now = new Date().toISOString();
   let student = data.studentId ? buildStudentIndexes().studentsById.get(data.studentId) : null;
   const recordsByKind = {};
+  if (student) {
+    const duplicateCourses = selectedCourses.filter(({ course }) => (state.manualCourseEnrollments || []).some((row) => (
+      row.studentId === student.id && row.courseId === course.id && !['archived', 'withdrawn'].includes(row.status)
+    )));
+    if (duplicateCourses.length) {
+      elements.quickEnrollmentSummary.innerHTML = `<div class="notice-line warning">${escapeHtml(studentName(student))} 已在 ${duplicateCourses.map((row) => escapeHtml(row.course.courseName)).join('、')} 名單中；本次未寫入任何科目，請重新勾選。</div>`;
+      return;
+    }
+  }
   if (!student) {
     const duplicate = getStudents().find((row) => (
       normalizedCompareText(studentName(row)) === normalizedCompareText(data.studentName) &&
@@ -5964,120 +6116,90 @@ elements.quickEnrollmentForm?.addEventListener('submit', async (event) => {
       }
     };
     if (!student.profile.name) return;
-    state.manualStudents.push(student);
+    mergeByIdIntoState('manualStudents', [student]);
+    recordsByKind.manualStudents = [student];
+  } else {
+    student = {
+      ...student,
+      updatedAt: now,
+      sheet: String(data.cohort || student.sheet || '').trim(),
+      profile: {
+        ...(student.profile || {}),
+        name: String(data.studentName || studentName(student)).trim(),
+        highSchool: String(data.highSchool || student.profile?.highSchool || '').trim(),
+        grade: String(data.grade || student.profile?.grade || '').trim(),
+        motherPhone: String(data.parentPhone || student.profile?.motherPhone || '').trim()
+      }
+    };
+    mergeByIdIntoState('manualStudents', [student]);
     recordsByKind.manualStudents = [student];
   }
 
-  const priorEnrollment = (state.manualCourseEnrollments || []).find((row) => (
-    row.studentId === student.id && row.courseId === course.id && !['archived', 'withdrawn'].includes(row.status)
-  ));
-  if (priorEnrollment) {
-    elements.quickEnrollmentSummary.innerHTML = `<div class="notice-line warning">${escapeHtml(studentName(student))} 已在 ${escapeHtml(course.courseName)} 名單中，未再建第二筆。</div>`;
-    return;
+  const packageNote = data.pricingMode === 'general_current' && selectedCourses.length > 1
+    ? `一般合報 ${selectedCourses.length} 科`
+    : data.pricingMode === 'manual' ? '逐科人工確認' : '';
+  const enrollments = [];
+  const receivables = [];
+  const membershipEvents = [];
+  const payments = [];
+  const audits = [];
+  for (const row of selectedCourses) {
+    const { course, tuitionAmount, firstClassDate } = row;
+    const enrollmentId = `manual_enrollment_${safeFirebaseKey(course.id)}_${safeFirebaseKey(student.id)}_${Date.now()}`;
+    const originalAmount = Math.max(tuitionAmount, Math.round(parseNumber(course.defaultTuition)) || 21600);
+    const note = [packageNote, data.note].filter(Boolean).join('；');
+    const enrollment = {
+      id: enrollmentId, source: 'dailyEnrollment', createdAt: now, updatedAt: now,
+      courseId: course.id, courseName: course.courseName, studentId: student.id, studentName: studentName(student),
+      tuitionAmount, originalAmount, startDate: firstClassDate, firstClassDate,
+      dueDate: data.paymentDate || firstClassDate, paymentDate: data.paymentDate || '', status: 'active', note
+    };
+    const receivable = {
+      id: receivableIdForEnrollment(enrollment.id), source: 'dailyEnrollment', sourceEnrollmentId: enrollment.id, enrollmentId: enrollment.id,
+      studentId: student.id, studentName: studentName(student), courseId: course.id, courseName: course.courseName,
+      accountId: 'ar_tuition', incomeAccountId: 'income_tuition', originalAmount,
+      discountAmount: Math.max(0, originalAmount - tuitionAmount), amount: tuitionAmount, paidAmount: 0, balance: tuitionAmount,
+      issuedDate: firstClassDate, dueDate: data.paymentDate || firstClassDate,
+      followUpStatus: data.paymentDate ? '已繳費' : '未追蹤', status: data.paymentDate ? 'paid' : 'open', note, createdAt: now, updatedAt: now
+    };
+    const membershipEvent = {
+      id: nowId('event'), source: 'dailyEnrollment', createdAt: now, updatedAt: now,
+      courseId: course.id, rosterKey: `manualCourse::${course.id}`, courseName: course.courseName,
+      month: firstClassDate.slice(0, 7), date: firstClassDate, sessionNo: '',
+      studentName: studentName(student), studentId: student.id, action: '加入', note: ['新生／加科入班', note].filter(Boolean).join('；')
+    };
+    const payment = data.paymentDate ? {
+      id: paymentIdForEnrollment(enrollment.id), receivableId: receivable.id, source: 'dailyEnrollmentInitial', sourceEnrollmentId: enrollment.id,
+      studentId: student.id, studentName: studentName(student), courseName: course.courseName,
+      date: data.paymentDate, amount: tuitionAmount, method: data.paymentMethod || '轉帳',
+      assetAccountId: data.paymentMethod === '現金' ? 'cash_on_hand' : 'bank_main', incomeAccountId: 'income_tuition',
+      note: ['入班同步收款', note].filter(Boolean).join('；'), status: 'posted', createdAt: now, updatedAt: now
+    } : null;
+    const audit = {
+      id: nowId('audit'), entityType: 'dailyEnrollment', entityId: enrollment.id, action: 'create',
+      summary: `入班 ${course.courseName}，${firstClassDate} 起計人數`, studentId: student.id, createdAt: now, user: auditUser()
+    };
+    enrollments.push(enrollment);
+    receivables.push(receivable);
+    membershipEvents.push(membershipEvent);
+    audits.push(audit);
+    if (payment) payments.push(payment);
   }
 
-  const enrollmentId = `manual_enrollment_${safeFirebaseKey(course.id)}_${safeFirebaseKey(student.id)}_${Date.now()}`;
-  const enrollment = {
-    id: enrollmentId,
-    source: 'dailyEnrollment',
-    createdAt: now,
-    updatedAt: now,
-    courseId: course.id,
-    courseName: course.courseName,
-    studentId: student.id,
-    studentName: studentName(student),
-    tuitionAmount,
-    originalAmount: Math.max(tuitionAmount, Math.round(parseNumber(course.defaultTuition))),
-    startDate: data.firstClassDate,
-    firstClassDate: data.firstClassDate,
-    dueDate: data.paymentDate || data.firstClassDate,
-    paymentDate: data.paymentDate || '',
-    status: 'active',
-    note: String(data.note || '').trim()
-  };
-  const receivable = {
-    id: receivableIdForEnrollment(enrollment.id),
-    source: 'dailyEnrollment',
-    sourceEnrollmentId: enrollment.id,
-    enrollmentId: enrollment.id,
-    studentId: student.id,
-    studentName: studentName(student),
-    courseId: course.id,
-    courseName: course.courseName,
-    accountId: 'ar_tuition',
-    incomeAccountId: 'income_tuition',
-    originalAmount: enrollment.originalAmount,
-    discountAmount: Math.max(0, enrollment.originalAmount - tuitionAmount),
-    amount: tuitionAmount,
-    paidAmount: 0,
-    balance: tuitionAmount,
-    issuedDate: data.firstClassDate,
-    dueDate: data.paymentDate || data.firstClassDate,
-    followUpStatus: data.paymentDate ? '已繳費' : '未追蹤',
-    status: data.paymentDate ? 'paid' : 'open',
-    note: String(data.note || '').trim(),
-    createdAt: now,
-    updatedAt: now
-  };
-  const membershipEvent = {
-    id: nowId('event'),
-    source: 'dailyEnrollment',
-    createdAt: now,
-    updatedAt: now,
-    courseId: course.id,
-    rosterKey: `manualCourse::${course.id}`,
-    courseName: course.courseName,
-    month: data.firstClassDate.slice(0, 7),
-    date: data.firstClassDate,
-    sessionNo: '',
-    studentName: studentName(student),
-    studentId: student.id,
-    action: '加入',
-    note: ['新生／加科入班', data.note].filter(Boolean).join('；')
-  };
-  const payment = data.paymentDate ? {
-    id: paymentIdForEnrollment(enrollment.id),
-    receivableId: receivable.id,
-    source: 'dailyEnrollmentInitial',
-    sourceEnrollmentId: enrollment.id,
-    studentId: student.id,
-    studentName: studentName(student),
-    courseName: course.courseName,
-    date: data.paymentDate,
-    amount: tuitionAmount,
-    method: data.paymentMethod || '轉帳',
-    assetAccountId: data.paymentMethod === '現金' ? 'cash_on_hand' : 'bank_main',
-    incomeAccountId: 'income_tuition',
-    note: ['入班同步收款', data.note].filter(Boolean).join('；'),
-    status: 'posted',
-    createdAt: now,
-    updatedAt: now
-  } : null;
-  const audit = {
-    id: nowId('audit'),
-    entityType: 'dailyEnrollment',
-    entityId: enrollment.id,
-    action: 'create',
-    summary: `入班 ${course.courseName}，${data.firstClassDate} 起計人數`,
-    studentId: student.id,
-    createdAt: now,
-    user: auditUser()
-  };
-
-  state.manualCourseEnrollments.push(enrollment);
-  state.receivables.push(receivable);
-  state.membershipEvents.push(membershipEvent);
-  state.auditLogs.push(audit);
-  if (payment) state.paymentLedger.push(payment);
-  recomputeReceivable(receivable);
-  recordsByKind.manualCourseEnrollments = [enrollment];
-  recordsByKind.receivables = [receivable];
-  recordsByKind.membershipEvents = [membershipEvent];
-  recordsByKind.auditLogs = [audit];
-  if (payment) recordsByKind.paymentLedger = [payment];
+  state.manualCourseEnrollments.push(...enrollments);
+  state.receivables.push(...receivables);
+  state.membershipEvents.push(...membershipEvents);
+  state.auditLogs.push(...audits);
+  state.paymentLedger.push(...payments);
+  receivables.forEach(recomputeReceivable);
+  recordsByKind.manualCourseEnrollments = enrollments;
+  recordsByKind.receivables = receivables;
+  recordsByKind.membershipEvents = membershipEvents;
+  recordsByKind.auditLogs = audits;
+  if (payments.length) recordsByKind.paymentLedger = payments;
 
   selectedCleanStudentId = student.id;
-  const successText = `${studentName(student)} 已加入 ${course.courseName}，${data.firstClassDate} 這堂開始計人數${data.paymentDate ? `；${data.paymentDate} 已記收款 ${formatMoney(tuitionAmount)}` : ''}。`;
+  const successText = `${studentName(student)} 已一次加入 ${selectedCourses.length} 科（${selectedCourses.map((row) => row.course.courseName).join('、')}），各科已同步老師名單與計薪起算日${data.paymentDate ? `；${data.paymentDate} 已記總收款 ${formatMoney(validation.totalTuition)}` : ''}。`;
   elements.quickEnrollmentForm.reset();
   renderAll();
   elements.quickEnrollmentSummary.innerHTML = `<div class="notice-line success">${escapeHtml(successText)}</div>`;
