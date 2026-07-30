@@ -31,7 +31,12 @@ import {
   validateSessionDatePlan
 } from './sessions.mjs';
 import { mergeCleanTeacherRows } from './clean-teacher-rows.mjs';
-import { calculateWithdrawalRefund, distributeRemainingTuition } from './withdrawal.mjs';
+import {
+  buildReceivableReallocation,
+  calculateWithdrawalRefund,
+  distributeRemainingTuition,
+  withdrawalPerSessionAmount
+} from './withdrawal.mjs';
 import {
   buildClassTransferRecords,
   transferCourseSubject,
@@ -241,6 +246,8 @@ const elements = {
   receivableRows: document.querySelector('#receivableRows'),
   refundPreview: document.querySelector('#refundPreview'),
   refundReceivable: document.querySelector('#refundReceivable'),
+  withdrawalStudent: document.querySelector('#withdrawalStudent'),
+  withdrawalStudentSearch: document.querySelector('#withdrawalStudentSearch'),
   tuitionRecords: document.querySelector('#tuitionRecords'),
   withdrawalRefundForm: document.querySelector('#withdrawalRefundForm'),
   payrollRecords: document.querySelector('#payrollRecords'),
@@ -1705,13 +1712,21 @@ function renderCleanTeacherCourseDetail(course) {
     const receivable = receivableMap.get(enrollment.id);
     const amount = parseNumber(receivable?.amount ?? enrollment.tuitionAmount);
     const withdrawal = student ? studentCourseWithdrawalInfo(student, course.courseName, receivable) : null;
+    const isWithdrawn = enrollment.status === 'withdrawn' || Boolean(receivable?.withdrawal);
+    const perSessionAmount = withdrawalPerSessionAmount({
+      status: isWithdrawn ? 'withdrawn' : enrollment.status,
+      amount,
+      sessionCount: parseNumber(course.sessionCount) || 24,
+      sessionsTaken: receivable?.withdrawal?.sessionsTaken,
+      unitPrice: receivable?.withdrawal?.listPricePerSession
+    });
     return `
-      <tr>
+      <tr class="${isWithdrawn ? 'is-withdrawn' : ''}">
         <td><strong>${escapeHtml(enrollment.studentName || studentName(student) || '')}</strong></td>
         <td>${escapeHtml(studentSchool(student))}</td>
         <td class="money">${formatMoney(amount)}</td>
-        <td class="money">${formatMoney(Math.round(amount / (parseNumber(course.sessionCount) || 24)))}</td>
-        <td>${escapeHtml(withdrawal?.label || receivableStatusLabel(receivable?.status) || enrollment.status || '')}</td>
+        <td class="money">${formatMoney(perSessionAmount)}</td>
+        <td>${isWithdrawn ? '<span class="status-badge withdrawn">已退班</span><br>' : ''}${escapeHtml(withdrawal?.label || receivableStatusLabel(receivable?.status) || enrollment.status || '')}</td>
       </tr>
     `;
   }).join('');
@@ -1745,11 +1760,13 @@ function renderCleanMovementLedger() {
     : '<option value="">尚無學生</option>';
   elements.cleanMovementStudent.value = students.some((student) => student.id === selectedStudent) ? selectedStudent : (selectedCleanStudentId || students[0]?.id || '');
   const student = students.find((row) => row.id === elements.cleanMovementStudent.value) || null;
+  if (student) syncWithdrawalFormOptions(student.id);
   const courseRows = buildStudentCourseFinanceRows(student);
   const courseOptions = courseRows.map((row) => `<option value="${escapeHtml(row.courseName)}" data-course-id="${escapeHtml(row.courseId || '')}" data-enrollment-id="${escapeHtml(row.enrollmentId || '')}">${escapeHtml(row.term || '未分學期')}｜${escapeHtml(row.courseName)}</option>`).join('');
   elements.cleanMovementCourse.innerHTML = courseOptions || '<option value="">這位學生尚無課程</option>';
 
-  const moneyRows = (state.paymentLedger || []).map((payment) => ({
+  const visiblePaymentLedger = (state.paymentLedger || []).filter((payment) => payment.source !== 'withdrawalReallocation');
+  const moneyRows = visiblePaymentLedger.map((payment) => ({
     date: payment.date || payment.createdAt?.slice(0, 10) || '',
     studentName: payment.studentName || '',
     studentId: payment.studentId || '',
@@ -1774,8 +1791,8 @@ function renderCleanMovementLedger() {
   elements.cleanMovementSummary.innerHTML = [
     summaryCell('異動紀錄', state.membershipEvents.length),
     summaryCell('換班紀錄', state.classTransfers.length),
-    summaryCell('收款 / 退費流水', state.paymentLedger.length),
-    summaryCell('退費筆數', state.paymentLedger.filter((payment) => parseNumber(payment.amount) < 0).length),
+    summaryCell('收款 / 退費流水', visiblePaymentLedger.length),
+    summaryCell('退費筆數', visiblePaymentLedger.filter((payment) => parseNumber(payment.amount) < 0).length),
     summaryCell('退出紀錄', state.membershipEvents.filter((event) => event.action === '退出').length)
   ].join('');
   elements.cleanMovementRows.innerHTML = rows.length
@@ -3025,12 +3042,13 @@ function renderMasterCourseDetail() {
   const studentRows = (course.enrollments || []).map((enrollment) => {
     const student = studentsById.get(enrollment.studentId);
     const receivable = receivableMap.get(enrollment.id);
+    const isWithdrawn = enrollment.status === 'withdrawn' || Boolean(receivable?.withdrawal);
     return `
-      <tr>
+      <tr class="${isWithdrawn ? 'is-withdrawn' : ''}">
         <td><strong>${escapeHtml(enrollment.studentName || studentName(student) || '')}</strong><br><span class="muted">${escapeHtml(studentSchool(student))}</span></td>
         <td class="money">${formatMoney(parseNumber(receivable?.amount ?? enrollment.tuitionAmount))}</td>
         <td class="money">${formatMoney(parseNumber(receivable?.paidAmount))}</td>
-        <td>${escapeHtml(receivableStatusLabel(receivable?.status || enrollment.status || 'open'))}</td>
+        <td>${isWithdrawn ? '<span class="status-badge withdrawn">已退班</span><br>' : ''}${escapeHtml((student ? studentCourseWithdrawalInfo(student, course.courseName, receivable)?.label : '') || receivableStatusLabel(receivable?.status || enrollment.status || 'open'))}</td>
         <td>${escapeHtml(enrollment.note || '')}</td>
       </tr>
     `;
@@ -5144,6 +5162,68 @@ function buildAccountingReports() {
   };
 }
 
+function withdrawalEligibleReceivables() {
+  const enrollmentById = new Map((state.manualCourseEnrollments || []).map((row) => [row.id, row]));
+  return (state.receivables || [])
+    .filter((receivable) => {
+      if (receivable.status === 'void' || receivable.withdrawal) return false;
+      if (parseNumber(receivable.amount) <= 0 && parseNumber(receivable.paidAmount) <= 0) return false;
+      const enrollment = enrollmentById.get(receivable.enrollmentId);
+      return !enrollment || !['archived', 'withdrawn'].includes(enrollment.status);
+    })
+    .sort((a, b) => `${a.studentName || ''} ${a.courseName || ''}`.localeCompare(`${b.studentName || ''} ${b.courseName || ''}`, 'zh-Hant'));
+}
+
+function withdrawalStudentKey(receivable) {
+  return receivable.studentId || `name:${receivable.studentName || ''}`;
+}
+
+function syncWithdrawalFormOptions(preferredStudentId = '') {
+  if (!elements.withdrawalStudent || !elements.refundReceivable) return;
+  const refundable = withdrawalEligibleReceivables();
+  const { studentsById } = buildStudentIndexes();
+  const studentRows = Array.from(new Map(refundable.map((receivable) => {
+    const key = withdrawalStudentKey(receivable);
+    const student = receivable.studentId ? studentsById.get(receivable.studentId) : null;
+    return [key, {
+      key,
+      id: receivable.studentId || '',
+      name: receivable.studentName || studentName(student),
+      school: studentSchool(student),
+      cohort: student ? studentCohortLabel(student) : '',
+      searchText: normalizedCompareText([
+        receivable.studentName,
+        studentSchool(student),
+        student ? studentCohortLabel(student) : '',
+        receivable.courseName
+      ].filter(Boolean).join(' '))
+    }];
+  })).values()).sort((a, b) => `${a.name} ${a.school}`.localeCompare(`${b.name} ${b.school}`, 'zh-Hant'));
+  const keyword = normalizedCompareText(elements.withdrawalStudentSearch?.value || '');
+  const visibleStudents = studentRows.filter((row) => !keyword || row.searchText.includes(keyword));
+  const currentStudentKey = elements.withdrawalStudent.value;
+  const preferredKey = visibleStudents.find((row) => row.id && row.id === preferredStudentId)?.key || '';
+  const selectedStudentKey = visibleStudents.some((row) => row.key === currentStudentKey)
+    ? currentStudentKey
+    : (preferredKey || visibleStudents[0]?.key || '');
+  elements.withdrawalStudent.innerHTML = visibleStudents.length
+    ? visibleStudents.map((row) => `<option value="${escapeHtml(row.key)}">${escapeHtml(row.name)}｜${escapeHtml(row.cohort || '未分年級')}｜${escapeHtml(row.school || '未填學校')}</option>`).join('')
+    : '<option value="">找不到可退班的學生</option>';
+  elements.withdrawalStudent.value = selectedStudentKey;
+  elements.withdrawalStudent.disabled = !visibleStudents.length;
+
+  const currentReceivableId = elements.refundReceivable.value;
+  const studentReceivables = refundable.filter((row) => withdrawalStudentKey(row) === selectedStudentKey);
+  elements.refundReceivable.innerHTML = studentReceivables.length
+    ? studentReceivables.map((receivable) => `<option value="${escapeHtml(receivable.id)}">${escapeHtml(receivable.courseName)}｜應收 ${formatMoney(receivable.amount)}｜已收 ${formatMoney(receivable.paidAmount)}</option>`).join('')
+    : '<option value="">這位學生沒有可退班課程</option>';
+  elements.refundReceivable.value = studentReceivables.some((receivable) => receivable.id === currentReceivableId)
+    ? currentReceivableId
+    : (studentReceivables[0]?.id || '');
+  elements.refundReceivable.disabled = !studentReceivables.length;
+  renderRefundPreview();
+}
+
 function syncAccountingForms() {
   const openReceivables = (state.receivables || [])
     .filter((receivable) => receivable.status !== 'void' && parseNumber(receivable.balance) > 0)
@@ -5174,17 +5254,8 @@ function syncAccountingForms() {
     : (studentsWithReceivables[0]?.studentId || studentsWithReceivables[0]?.studentName || '');
   elements.batchPaymentStudent.disabled = !studentsWithReceivables.length;
 
-  const selectedRefund = elements.refundReceivable.value;
-  const refundable = (state.receivables || [])
-    .filter((receivable) => receivable.status !== 'void' && !receivable.withdrawal && parseNumber(receivable.paidAmount) > 0)
-    .sort((a, b) => `${a.studentName || ''} ${a.courseName || ''}`.localeCompare(`${b.studentName || ''} ${b.courseName || ''}`, 'zh-Hant'));
-  elements.refundReceivable.innerHTML = refundable.length
-    ? refundable.map((receivable) => `<option value="${escapeHtml(receivable.id)}">${escapeHtml(receivable.studentName)}｜${escapeHtml(receivable.courseName)}｜已收 ${formatMoney(receivable.paidAmount)}</option>`).join('')
-    : '<option value="">尚無可退費收款</option>';
-  elements.refundReceivable.value = refundable.some((receivable) => receivable.id === selectedRefund) ? selectedRefund : (refundable[0]?.id || '');
-  elements.refundReceivable.disabled = !refundable.length;
+  syncWithdrawalFormOptions(selectedCleanStudentId || elements.cleanMovementStudent?.value || '');
   renderBatchPaymentChoices();
-  renderRefundPreview();
 }
 
 function receivablesForBatchStudent() {
@@ -5371,13 +5442,18 @@ function refundPlan() {
   if (!receivable) return null;
   const group = withdrawalCourseGroup(receivable);
   const totalSessions = Math.max(1, Math.round(parseNumber(data.totalSessions)) || Math.round(parseNumber(group.targetCourse?.sessionCount)) || 24);
-  let withdrawSessionNo = Math.round(parseNumber(data.withdrawSessionNo));
-  if (!withdrawSessionNo && data.date && group.targetCourse?.id) {
-    const plan = state.courseSessionPlans[payrollSessionPlanKey(`manualCourse::${group.targetCourse.id}`, String(data.date).slice(0, 7))];
-    const matched = (plan?.sessions || []).find((session) => normalizeIsoDate(session.date) >= normalizeIsoDate(data.date));
-    withdrawSessionNo = Math.round(parseNumber(matched?.sessionNo));
-  }
-  const sessionsTaken = Math.max(0, Math.round(parseNumber(data.sessionsTaken)) || Math.max(0, withdrawSessionNo - 1));
+  const manualWithdrawSessionNo = Math.max(0, Math.round(parseNumber(data.withdrawSessionNo)));
+  const sessionsTakenInputProvided = String(data.sessionsTaken || '').trim() !== '';
+  const manualSessionsTaken = sessionsTakenInputProvided ? Math.max(0, Math.round(parseNumber(data.sessionsTaken))) : 0;
+  const sessionPlan = data.date && group.targetCourse?.id
+    ? state.courseSessionPlans[payrollSessionPlanKey(`manualCourse::${group.targetCourse.id}`, String(data.date).slice(0, 7))]
+    : null;
+  const matchedSession = data.date
+    ? (sessionPlan?.sessions || []).find((session) => normalizeIsoDate(session.date) >= normalizeIsoDate(data.date))
+    : null;
+  const matchedSessionNo = Math.max(0, Math.round(parseNumber(matchedSession?.sessionNo)));
+  const withdrawSessionNo = manualWithdrawSessionNo || matchedSessionNo || (sessionsTakenInputProvided ? manualSessionsTaken + 1 : 0);
+  const sessionsTaken = sessionsTakenInputProvided ? manualSessionsTaken : Math.max(0, withdrawSessionNo - 1);
   const listPricePerSession = Math.max(0, parseNumber(data.listPricePerSession)) || Math.round(parseNumber(group.targetCourse?.refundUnitPrice)) || 1000;
   const remainingInputProvided = String(data.remainingTuitionAmount || '').trim() !== '';
   const remainingTuition = remainingInputProvided
@@ -5393,13 +5469,26 @@ function refundPlan() {
     refundAmount: String(data.refundAmount || '').trim()
   });
   const earnedAmount = calculation.attendedCharge;
+  const retainedCourseRevenue = Math.min(
+    Math.max(0, parseNumber(receivable.originalAmount || receivable.amount)),
+    earnedAmount
+  );
+  const remainingAllocations = distributeRemainingTuition(remainingTuition, group.remainingReceivables);
+  const missingDate = !data.date;
+  const needsSessionCount = !sessionsTakenInputProvided && !withdrawSessionNo;
+  const sessionCountMismatch = sessionsTakenInputProvided && manualWithdrawSessionNo > 0 && manualSessionsTaken !== manualWithdrawSessionNo - 1;
+  const sessionPlanMismatch = manualWithdrawSessionNo > 0 && matchedSessionNo > 0 && manualWithdrawSessionNo !== matchedSessionNo;
+  const exceedsCourseSessions = sessionsTaken > totalSessions || withdrawSessionNo > totalSessions + 1;
+  const needsRefundMethodReview = calculation.refundAmount > 0 && data.method === '無退費';
+  const canSubmit = !missingDate && !needsSessionCount && !sessionCountMismatch && !sessionPlanMismatch && !exceedsCourseSessions && !needsManualRemainingTuition && !needsRefundMethodReview;
   return {
     receivable,
     ...group,
-    date: data.date || todayIso(),
+    date: data.date || '',
     method: data.method || '轉帳退費',
     withdrawSessionNo,
     sessionsTaken,
+    sessionsTakenInputProvided,
     totalSessions,
     listPricePerSession,
     paidTotal,
@@ -5407,8 +5496,21 @@ function refundPlan() {
     remainingInputProvided,
     needsManualRemainingTuition,
     earnedAmount,
+    retainedCourseRevenue,
+    remainingAllocations,
+    matchedSession,
+    matchedSessionNo,
+    missingDate,
+    needsSessionCount,
+    sessionCountMismatch,
+    sessionPlanMismatch,
+    exceedsCourseSessions,
+    needsRefundMethodReview,
+    canSubmit,
     computedRefund: calculation.computedRefund,
     refundAmount: calculation.refundAmount,
+    refundOverrideProvided: calculation.refundOverrideProvided,
+    refundDifference: calculation.refundDifference,
     note: String(data.note || '').trim()
   };
 }
@@ -5422,13 +5524,36 @@ function renderRefundPreview() {
     if (submitButton) submitButton.disabled = true;
     return;
   }
-  if (submitButton) submitButton.disabled = plan.needsManualRemainingTuition || plan.refundAmount <= 0;
+  if (submitButton) submitButton.disabled = !plan.canSubmit;
+  const teacherText = plan.targetCourse ? quickEnrollmentTeacherText(plan.targetCourse) : '尚未連到課程主檔';
+  const affectedSessionText = plan.matchedSession
+    ? `${plan.matchedSession.date} 第 ${plan.matchedSession.sessionNo} 堂`
+    : (plan.withdrawSessionNo ? `第 ${plan.withdrawSessionNo} 堂` : '尚未確認');
   elements.refundPreview.innerHTML = `
-    <div class="notice-line">
-      ${escapeHtml(plan.receivable.studentName)}｜${escapeHtml(plan.receivable.courseName)}：本學期已收 ${formatMoney(plan.paidTotal)}，退班後剩 ${formatMoney(plan.remainingReceivables.length)} 科，剩餘科目重算 ${formatMoney(plan.remainingTuition)}；已上 ${formatMoney(plan.sessionsTaken)} 堂 × ${formatMoney(plan.listPricePerSession)} = ${formatMoney(plan.earnedAmount)}，預計退 ${formatMoney(plan.refundAmount)}。
+    <div class="withdrawal-impact-grid">
+      <div><span>本學期已收</span><strong>${formatMoney(plan.paidTotal)}</strong></div>
+      <div><span>退掉科目保留收入</span><strong>${formatMoney(plan.retainedCourseRevenue)}</strong></div>
+      <div><span>剩餘科目重算</span><strong>${formatMoney(plan.remainingTuition)}</strong></div>
+      <div><span>${plan.refundOverrideProvided ? '實際退費（人工覆寫）' : '預計退費'}</span><strong>${formatMoney(plan.refundAmount)}</strong></div>
+    </div>
+    <div class="withdrawal-impact-list">
+      <div><strong>學生／課程</strong><span>${escapeHtml(plan.receivable.studentName)}｜${escapeHtml(plan.receivable.courseName)}</span></div>
+      <div><strong>老師名單</strong><span>${escapeHtml(teacherText)}；保留歷史列並標成已退班</span></div>
+      <div><strong>退班生效</strong><span>${escapeHtml(plan.date || '尚未填日期')}；${escapeHtml(affectedSessionText)}起不計老師薪資人數</span></div>
+      <div><strong>已上堂數</strong><span>${formatMoney(plan.sessionsTaken)} 堂 × ${formatMoney(plan.listPricePerSession)} = ${formatMoney(plan.earnedAmount)}</span></div>
+      <div><strong>帳務結果</strong><span>退班科目收入改為 ${formatMoney(plan.retainedCourseRevenue)}；${plan.refundAmount > 0 ? `另建 ${formatMoney(plan.refundAmount)} 退費流水` : '不建立退費流水，只記退班'}</span></div>
     </div>
     ${plan.packageRule ? `<p class="muted compact-note">原合報：${escapeHtml(plan.packageRule.label)}；退班後：${escapeHtml(plan.remainingRule?.label || '需人工確認學費')}。</p>` : ''}
+    ${plan.remainingAllocations.length ? `<div class="mini-list">${plan.remainingAllocations.map(({ row, amount }) => `<div class="mini-row"><strong>${escapeHtml(row.courseName || '')}</strong><span>退班後應收 ${formatMoney(amount)}</span></div>`).join('')}</div>` : ''}
+    ${plan.missingDate ? '<div class="notice-line warning">請填退班生效日；這一天是第一堂不再計入老師薪資人數的日期。</div>' : ''}
+    ${plan.needsSessionCount ? '<div class="notice-line warning">目前沒有可對應的堂次日期。請填「從第幾堂開始不計」或「已上堂數」。</div>' : ''}
+    ${plan.sessionCountMismatch ? '<div class="notice-line warning">「已上堂數」應等於「退班堂次 − 1」，請核對兩個欄位。</div>' : ''}
+    ${plan.sessionPlanMismatch ? `<div class="notice-line warning">這個日期在已存堂次中對應第 ${formatMoney(plan.matchedSessionNo)} 堂，和手填的第 ${formatMoney(plan.withdrawSessionNo)} 堂不同，請核對。</div>` : ''}
+    ${plan.exceedsCourseSessions ? '<div class="notice-line warning">退班堂次或已上堂數超過課程總堂數，請核對。</div>' : ''}
     ${plan.needsManualRemainingTuition ? '<div class="notice-line warning">這組可能是學測／分科特殊套餐，APP 不會猜剩餘科目學費。請先填「退班後剩餘科目學費」。</div>' : ''}
+    ${plan.needsRefundMethodReview ? '<div class="notice-line warning">目前仍有退費金額，退費方式不能選「無退費」。</div>' : ''}
+    ${plan.refundOverrideProvided && plan.refundDifference !== 0 ? `<div class="notice-line warning">人工退費和系統試算相差 ${formatMoney(plan.refundDifference)}，送出後會保留這個人工覆寫。</div>` : ''}
+    ${plan.canSubmit ? '<div class="notice-line success">可送出：同一次操作會更新選課狀態、應收／退費、老師名單歷史、退班事件與稽核紀錄；已完成的薪資快照不會重算。</div>' : ''}
   `;
 }
 
@@ -5480,8 +5605,9 @@ function renderAccounting() {
       `).join('')
     : emptyRow(9);
 
-  elements.paymentLedgerRows.innerHTML = state.paymentLedger.length
-    ? state.paymentLedger
+  const visiblePaymentLedger = (state.paymentLedger || []).filter((payment) => payment.source !== 'withdrawalReallocation');
+  elements.paymentLedgerRows.innerHTML = visiblePaymentLedger.length
+    ? visiblePaymentLedger
       .slice()
       .sort((a, b) => `${b.date || ''} ${b.createdAt || ''}`.localeCompare(`${a.date || ''} ${a.createdAt || ''}`))
       .map((payment) => `
@@ -5963,7 +6089,11 @@ elements.cleanTeacherCourseRows?.addEventListener('click', (event) => {
   renderCleanTeacherLedger();
 });
 
-elements.cleanMovementStudent?.addEventListener('change', renderCleanMovementLedger);
+elements.cleanMovementStudent?.addEventListener('change', () => {
+  selectedCleanStudentId = elements.cleanMovementStudent.value || '';
+  syncWithdrawalFormOptions(selectedCleanStudentId);
+  renderCleanMovementLedger();
+});
 
 elements.classTransferStudent?.addEventListener('change', () => syncClassTransferFormOptions());
 elements.classTransferFromCourse?.addEventListener('change', () => syncClassTransferFormOptions());
@@ -6987,25 +7117,41 @@ elements.batchPaymentForm.addEventListener('submit', async (event) => {
   element.addEventListener('change', renderRefundPreview);
 });
 
+elements.withdrawalStudentSearch?.addEventListener('input', () => syncWithdrawalFormOptions());
+elements.withdrawalStudent?.addEventListener('change', () => syncWithdrawalFormOptions());
+
 elements.withdrawalRefundForm.addEventListener('submit', async (event) => {
   event.preventDefault();
   const plan = refundPlan();
-  if (!plan || plan.refundAmount <= 0 || plan.needsManualRemainingTuition) return;
+  if (!plan?.canSubmit) {
+    renderRefundPreview();
+    return;
+  }
+  const submitButton = elements.withdrawalRefundForm.querySelector('button[type="submit"]');
+  if (submitButton) submitButton.disabled = true;
   const now = new Date().toISOString();
-  plan.receivable.amount = Math.min(
-    Math.max(0, parseNumber(plan.receivable.originalAmount || plan.receivable.amount)),
-    plan.earnedAmount
-  );
+  const withdrawalId = nowId('withdrawal');
+  plan.receivable.amount = plan.retainedCourseRevenue;
   plan.receivable.withdrawal = {
+    id: withdrawalId,
     date: plan.date,
     withdrawSessionNo: plan.withdrawSessionNo,
     sessionsTaken: plan.sessionsTaken,
     totalSessions: plan.totalSessions,
     listPricePerSession: plan.listPricePerSession,
+    retainedCourseRevenue: plan.retainedCourseRevenue,
+    originalCoursePaidAmount: parseNumber(plan.receivable.paidAmount),
+    originalPackagePaidTotal: plan.paidTotal,
+    remainingSubjectCount: plan.remainingReceivables.length,
+    remainingTuition: plan.remainingTuition,
     refundAmount: plan.refundAmount,
+    computedRefund: plan.computedRefund,
+    refundOverrideProvided: plan.refundOverrideProvided,
+    method: plan.refundAmount > 0 ? plan.method : '無退費',
     note: plan.note
   };
-  const repricedReceivables = distributeRemainingTuition(plan.remainingTuition, plan.remainingReceivables)
+  plan.receivable.updatedAt = now;
+  const repricedReceivables = plan.remainingAllocations
     .map(({ row, amount }) => {
       row.amount = amount;
       row.discountAmount = Math.max(0, parseNumber(row.originalAmount) - amount);
@@ -7013,8 +7159,9 @@ elements.withdrawalRefundForm.addEventListener('submit', async (event) => {
       row.updatedAt = now;
       return row;
     });
-  const refund = {
+  const refund = plan.refundAmount > 0 ? {
     id: nowId('refund'),
+    withdrawalId,
     receivableId: plan.receivable.id,
     studentId: plan.receivable.studentId,
     studentName: plan.receivable.studentName,
@@ -7022,7 +7169,9 @@ elements.withdrawalRefundForm.addEventListener('submit', async (event) => {
     date: plan.date,
     amount: -Math.abs(plan.refundAmount),
     method: plan.method,
-    assetAccountId: plan.method === '現金退費' ? 'cash_on_hand' : 'bank_main',
+    assetAccountId: plan.method === '現金退費'
+      ? 'cash_on_hand'
+      : (plan.method === '保留抵用' ? 'discount_voucher' : 'bank_main'),
     incomeAccountId: plan.receivable.incomeAccountId || 'income_tuition',
     note: [
       `退班第 ${plan.withdrawSessionNo || ''} 堂`,
@@ -7033,14 +7182,61 @@ elements.withdrawalRefundForm.addEventListener('submit', async (event) => {
     source: 'withdrawalRefund',
     createdAt: now,
     updatedAt: now
-  };
-  state.paymentLedger.push(refund);
+  } : null;
+  if (refund) state.paymentLedger.push(refund);
+
+  const affectedReceivables = [plan.receivable, ...repricedReceivables];
+  const receivablesById = new Map(affectedReceivables.map((row) => [row.id, row]));
+  const reallocationTransfers = buildReceivableReallocation(
+    affectedReceivables,
+    plan.receivable.id,
+    plan.refundAmount
+  );
+  const reallocationPayments = reallocationTransfers.flatMap((transfer, index) => {
+    const from = receivablesById.get(transfer.fromReceivableId);
+    const to = receivablesById.get(transfer.toReceivableId);
+    const base = {
+      withdrawalId,
+      studentId: plan.receivable.studentId,
+      studentName: plan.receivable.studentName,
+      date: plan.date,
+      method: '合報退班內部重分攤',
+      assetAccountId: 'ar_tuition',
+      incomeAccountId: plan.receivable.incomeAccountId || 'income_tuition',
+      status: 'posted',
+      source: 'withdrawalReallocation',
+      createdAt: now,
+      updatedAt: now
+    };
+    return [
+      {
+        ...base,
+        id: `${withdrawalId}_reallocation_${index + 1}_out`,
+        receivableId: from.id,
+        courseName: from.courseName,
+        amount: -transfer.amount,
+        note: `退班後合報重分攤至 ${to.courseName}`
+      },
+      {
+        ...base,
+        id: `${withdrawalId}_reallocation_${index + 1}_in`,
+        receivableId: to.id,
+        courseName: to.courseName,
+        amount: transfer.amount,
+        note: `退班後合報由 ${from.courseName} 重分攤`
+      }
+    ];
+  });
+  state.paymentLedger.push(...reallocationPayments);
   recomputeReceivable(plan.receivable);
   repricedReceivables.forEach(recomputeReceivable);
   if (plan.targetEnrollment) {
     plan.targetEnrollment.status = 'withdrawn';
     plan.targetEnrollment.endDate = plan.date;
     plan.targetEnrollment.withdrawSessionNo = plan.withdrawSessionNo;
+    plan.targetEnrollment.sessionsTaken = plan.sessionsTaken;
+    plan.targetEnrollment.withdrawal = { ...plan.receivable.withdrawal };
+    plan.targetEnrollment.note = appendUniqueNotes(plan.targetEnrollment.note, `${plan.date.slice(5).replace('-', '/')}退`);
     plan.targetEnrollment.updatedAt = now;
   }
   const membershipEvent = {
@@ -7057,16 +7253,26 @@ elements.withdrawalRefundForm.addEventListener('submit', async (event) => {
     studentName: plan.receivable.studentName,
     studentId: plan.receivable.studentId,
     action: '退出',
-    note: `退費 ${formatMoney(plan.refundAmount)}；已上 ${formatMoney(plan.sessionsTaken)} 堂；剩餘 ${formatMoney(plan.remainingReceivables.length)} 科重算 ${formatMoney(plan.remainingTuition)}`
+    note: `${plan.refundAmount > 0 ? `退費 ${formatMoney(plan.refundAmount)}` : '無退費'}；已上 ${formatMoney(plan.sessionsTaken)} 堂；保留收入 ${formatMoney(plan.retainedCourseRevenue)}；剩餘 ${formatMoney(plan.remainingReceivables.length)} 科重算 ${formatMoney(plan.remainingTuition)}`
   };
   state.membershipEvents.push(membershipEvent);
   const audit = {
     id: nowId('audit'),
     entityType: 'withdrawalRefund',
-    entityId: refund.id,
+    entityId: withdrawalId,
     action: 'create',
-    summary: `${plan.receivable.studentName} 退 ${plan.receivable.courseName}，退費 ${formatMoney(plan.refundAmount)}`,
+    summary: `${plan.receivable.studentName} 退 ${plan.receivable.courseName}，${plan.refundAmount > 0 ? `退費 ${formatMoney(plan.refundAmount)}` : '無退費'}，老師名單保留歷史列`,
     studentId: plan.receivable.studentId,
+    detail: {
+      date: plan.date,
+      withdrawSessionNo: plan.withdrawSessionNo,
+      sessionsTaken: plan.sessionsTaken,
+      retainedCourseRevenue: plan.retainedCourseRevenue,
+      remainingTuition: plan.remainingTuition,
+      refundAmount: plan.refundAmount,
+      refundOverrideProvided: plan.refundOverrideProvided,
+      reallocationCount: reallocationTransfers.length
+    },
     createdAt: now,
     user: auditUser()
   };
@@ -7075,7 +7281,7 @@ elements.withdrawalRefundForm.addEventListener('submit', async (event) => {
   renderAll();
   try {
     await saveCloudRecordsBatch({
-      paymentLedger: [refund],
+      paymentLedger: [refund, ...reallocationPayments].filter(Boolean),
       receivables: [plan.receivable, ...repricedReceivables],
       membershipEvents: [membershipEvent],
       manualCourseEnrollments: plan.targetEnrollment ? [plan.targetEnrollment] : [],
@@ -7083,6 +7289,8 @@ elements.withdrawalRefundForm.addEventListener('submit', async (event) => {
     });
   } catch (error) {
     setCloudStatus(`雲端寫入失敗：${error.code || error.message}`);
+  } finally {
+    renderRefundPreview();
   }
 });
 
@@ -7242,7 +7450,7 @@ elements.exportReceivablesCsv.addEventListener('click', () => {
 
 elements.exportPaymentLedgerCsv.addEventListener('click', () => {
   const rows = [['日期', '學生', '課程', '付款方式', '入帳科目', '金額', '狀態', '沖銷原收款', '備註']];
-  for (const payment of state.paymentLedger || []) {
+  for (const payment of (state.paymentLedger || []).filter((row) => row.source !== 'withdrawalReallocation')) {
     rows.push([
       payment.date,
       payment.studentName,

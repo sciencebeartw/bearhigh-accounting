@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { calculateWithdrawalRefund, distributeRemainingTuition } from '../public/js/withdrawal.mjs';
+import {
+  buildReceivableReallocation,
+  calculateWithdrawalRefund,
+  distributeRemainingTuition,
+  withdrawalPerSessionAmount
+} from '../public/js/withdrawal.mjs';
 
 test('three to two subjects reprices package before refunding attended sessions', () => {
   const result = calculateWithdrawalRefund({
@@ -29,4 +34,42 @@ test('two to one subject uses the confirmed single-subject price', () => {
 test('remaining package tuition is distributed without losing rounding remainder', () => {
   const rows = distributeRemainingTuition(42200, [{ id: 'a' }, { id: 'b' }]);
   assert.deepEqual(rows.map((row) => row.amount), [21100, 21100]);
+});
+
+test('manual zero refund remains distinguishable from the automatic refund', () => {
+  const result = calculateWithdrawalRefund({
+    paidTotal: 21600,
+    remainingTuition: 0,
+    sessionsTaken: 6,
+    unitPrice: 1000,
+    refundAmount: '0'
+  });
+  assert.equal(result.computedRefund, 15600);
+  assert.equal(result.refundAmount, 0);
+  assert.equal(result.refundOverrideProvided, true);
+  assert.equal(result.refundDifference, -15600);
+});
+
+test('withdrawn roster uses the recorded withdrawal unit price instead of 24-session average', () => {
+  assert.equal(withdrawalPerSessionAmount({
+    status: 'withdrawn',
+    amount: 20000,
+    sessionCount: 24,
+    sessionsTaken: 20,
+    unitPrice: 1000
+  }), 1000);
+  assert.equal(withdrawalPerSessionAmount({ amount: 21600, sessionCount: 24 }), 900);
+});
+
+test('package repricing creates balanced internal transfers after the external refund', () => {
+  const transfers = buildReceivableReallocation([
+    { id: 'withdrawn', paidAmount: 20600, amount: 6000 },
+    { id: 'remain-a', paidAmount: 20600, amount: 21100 },
+    { id: 'remain-b', paidAmount: 20600, amount: 21100 }
+  ], 'withdrawn', 13600);
+  assert.deepEqual(transfers, [
+    { fromReceivableId: 'withdrawn', toReceivableId: 'remain-a', amount: 500 },
+    { fromReceivableId: 'withdrawn', toReceivableId: 'remain-b', amount: 500 }
+  ]);
+  assert.equal(transfers.reduce((sum, row) => sum + row.amount, 0), 1000);
 });

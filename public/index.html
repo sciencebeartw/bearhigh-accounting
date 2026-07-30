@@ -404,7 +404,7 @@
           <div class="section-heading">
             <div>
               <h2>進退班與收退費</h2>
-              <p class="muted">先記課程生效日期與堂次；有金額時再進入同一位學生的收款／退費工具。</p>
+              <p class="muted">新生、退班與換班都在這裡完成；系統會同步帳務、老師名單與計薪生效日。</p>
             </div>
             <button class="ghost" id="movementBackToStudent" type="button">返回學生帳務</button>
           </div>
@@ -494,7 +494,70 @@
               <div class="actions wide"><button class="primary" type="submit">確認換班，同步兩班計薪人數</button></div>
             </form>
           </details>
-          <h3 class="workflow-subheading">既有學生進／退班</h3>
+          <details class="workflow-card" open>
+            <summary>退班／退費（一次完成學生帳務、老師名單與計薪生效日）</summary>
+            <form class="form-grid compact-form workflow-form" id="withdrawalRefundForm">
+              <label>
+                <span>先搜尋姓名／學校</span>
+                <input id="withdrawalStudentSearch" type="search" autocomplete="off" placeholder="輸入姓名或學校">
+              </label>
+              <label>
+                <span>學生</span>
+                <select id="withdrawalStudent"></select>
+              </label>
+              <label>
+                <span>要退的課程</span>
+                <select name="receivableId" id="refundReceivable"></select>
+              </label>
+              <label>
+                <span>退班生效日（當堂起不計）</span>
+                <input name="date" type="date" required>
+              </label>
+              <label>
+                <span>從第幾堂開始不計</span>
+                <input name="withdrawSessionNo" inputmode="numeric" placeholder="例：第 7 堂退就填 7">
+              </label>
+              <label>
+                <span>已上堂數</span>
+                <input name="sessionsTaken" inputmode="numeric" placeholder="例：第 7 堂退，已上 6 堂">
+              </label>
+              <label>
+                <span>總堂數</span>
+                <input name="totalSessions" inputmode="numeric" placeholder="預設帶課程堂數">
+              </label>
+              <label>
+                <span>退班每堂計費</span>
+                <input name="listPricePerSession" inputmode="numeric" placeholder="預設 1,000">
+              </label>
+              <label>
+                <span>退班後剩餘科目學費</span>
+                <input name="remainingTuitionAmount" inputmode="numeric" placeholder="一般合報自動重算">
+              </label>
+              <label>
+                <span>實際退費金額</span>
+                <input name="refundAmount" inputmode="numeric" placeholder="空白採系統試算，可填 0">
+              </label>
+              <label>
+                <span>退費方式</span>
+                <select name="method">
+                  <option value="轉帳退費">轉帳退費</option>
+                  <option value="現金退費">現金退費</option>
+                  <option value="保留抵用">保留抵用</option>
+                  <option value="無退費">無退費，只記退班</option>
+                </select>
+              </label>
+              <label class="wide">
+                <span>備註</span>
+                <input name="note" autocomplete="off" placeholder="例：家長通知、特殊折扣原因">
+              </label>
+              <div class="wide" id="refundPreview"></div>
+              <div class="actions wide">
+                <button class="danger" type="submit">確認退班、退費並同步老師名單</button>
+              </div>
+            </form>
+          </details>
+          <h3 class="workflow-subheading">只記名單異動（沒有收款或退費時使用）</h3>
+          <p class="muted">一般退班請使用上方「退班／退費」；這裡只補登不牽涉金額的加入或退出。</p>
           <form class="form-grid compact-form" id="cleanMovementForm">
             <label>
               <span>學生</span>
@@ -534,7 +597,7 @@
             </label>
             <div class="actions wide">
               <button class="primary" type="submit">記入異動</button>
-              <button class="ghost" id="openLegacyAccounting" type="button">繼續處理收款／退費</button>
+              <button class="ghost" id="openLegacyAccounting" type="button">其他收款／分期工具</button>
             </div>
           </form>
           <section class="import-summary" id="cleanMovementSummary"></section>
@@ -1664,65 +1727,6 @@
         <section class="section-block">
           <div class="section-heading">
             <div>
-              <h2>退班退費</h2>
-              <p class="muted">一堂以原價計，依已上堂數計算應留收入，剩餘退回並寫入負數流水。</p>
-            </div>
-          </div>
-          <form class="form-grid compact-form" id="withdrawalRefundForm">
-            <label>
-              <span>應收 / 科目</span>
-              <select name="receivableId" id="refundReceivable"></select>
-            </label>
-            <label>
-              <span>退班日期</span>
-              <input name="date" type="date" required>
-            </label>
-            <label>
-              <span>從第幾堂退</span>
-              <input name="withdrawSessionNo" inputmode="numeric" placeholder="例：7">
-            </label>
-            <label>
-              <span>已上堂數</span>
-              <input name="sessionsTaken" inputmode="numeric" placeholder="例：6">
-            </label>
-            <label>
-              <span>總堂數</span>
-              <input name="totalSessions" inputmode="numeric" placeholder="例：24">
-            </label>
-            <label>
-              <span>每堂原價</span>
-              <input name="listPricePerSession" inputmode="numeric" placeholder="可自動推算">
-            </label>
-            <label>
-              <span>退班後剩餘科目學費</span>
-              <input name="remainingTuitionAmount" inputmode="numeric" placeholder="一般合報自動重算">
-            </label>
-            <label>
-              <span>退費金額</span>
-              <input name="refundAmount" inputmode="numeric" placeholder="空白則自動計算">
-            </label>
-            <label>
-              <span>退費方式</span>
-              <select name="method">
-                <option value="轉帳退費">轉帳退費</option>
-                <option value="現金退費">現金退費</option>
-                <option value="保留抵用">保留抵用</option>
-              </select>
-            </label>
-            <label class="wide">
-              <span>備註</span>
-              <input name="note" autocomplete="off">
-            </label>
-            <div class="wide" id="refundPreview"></div>
-            <div class="actions wide">
-              <button class="danger" type="submit">記入退班退費</button>
-            </div>
-          </form>
-        </section>
-
-        <section class="section-block">
-          <div class="section-heading">
-            <div>
               <h2>收款 / 退費紀錄</h2>
               <p class="muted">這裡只看實際現金或匯款流動；作廢收款會保留原紀錄並新增負數沖銷。</p>
             </div>
@@ -1967,6 +1971,6 @@
       </tr>
     </template>
 
-    <script type="module" src="./js/app.mjs?v=20260730_multi_enrollment"></script>
+    <script type="module" src="./js/app.mjs?v=20260730_withdrawal_workflow"></script>
   </body>
 </html>
