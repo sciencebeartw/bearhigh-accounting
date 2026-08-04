@@ -329,6 +329,53 @@ button {
   padding: 10px 12px;
 }
 
+.session-review-actions {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  justify-content: flex-end;
+}
+
+.checkbox-line.compact-checkbox {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  min-height: 40px;
+  padding: 8px 10px;
+}
+
+.attendance-review-toolbar {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.attendance-headcount-input {
+  min-width: 74px;
+  width: 84px;
+}
+
+.attendance-note-input {
+  min-width: 180px;
+}
+
+.attendance-difference {
+  font-variant-numeric: tabular-nums;
+  font-weight: 800;
+}
+
+.attendance-difference.has-difference {
+  color: #8a4b00;
+}
+
+.attendance-row-error td {
+  background: #fff8e8;
+}
+
 .payroll-inline-event {
   background: #f5fbfe;
   border: 1px solid var(--line);
@@ -416,6 +463,7 @@ textarea {
 
 .wide {
   grid-column: 1 / -1;
+  min-width: 0;
 }
 
 .course-picker {
@@ -1506,6 +1554,15 @@ tr.is-selected td {
   .session-tools {
     align-items: stretch;
     flex-direction: column;
+  }
+
+  .session-review-actions {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .checkbox-line.compact-checkbox {
+    padding-top: 8px;
   }
 
   .detail-panel {

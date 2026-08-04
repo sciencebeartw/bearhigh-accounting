@@ -23,6 +23,8 @@ import {
   formatMoney
 } from './pricing.mjs';
 import {
+  applySessionAttendanceVerification,
+  attendanceVerificationErrors,
   buildSessionHeadcountRows,
   effectiveSessionsForEvents,
   normalizeIsoDate,
@@ -69,6 +71,7 @@ let masterImportPreview = null;
 let payrollPreview = null;
 let payrollSettlement = null;
 let sessionPlanEditorKey = '';
+let payrollSessionVerificationDraft = {};
 
 state.tuitionPayments ||= [];
 state.membershipEvents ||= [];
@@ -200,6 +203,8 @@ const elements = {
   payrollPreviewRows: document.querySelector('#payrollPreviewRows'),
   payrollPreviewSummary: document.querySelector('#payrollPreviewSummary'),
   payrollRosterBlock: document.querySelector('#payrollRosterBlock'),
+  payrollCalendarChecked: document.querySelector('#payrollCalendarChecked'),
+  payrollRuleSummary: document.querySelector('#payrollRuleSummary'),
   payrollSessionDates: document.querySelector('#payrollSessionDates'),
   payrollSessionHeadcount: document.querySelector('#payrollSessionHeadcount'),
   payrollSessionSummary: document.querySelector('#payrollSessionSummary'),
@@ -3621,8 +3626,15 @@ function selectedPayrollSessionPlanKey() {
   return payrollSessionPlanKey(elements.payrollRosterBlock.value, elements.payrollCalcMonth.value);
 }
 
+function payrollSessionDraftKey(session) {
+  return `${Number(session.sessionNo || 0)}::${normalizeIsoDate(session.date)}`;
+}
+
 function currentPayrollSessionRows() {
-  return parseCourseSessionDates(elements.payrollSessionDates.value);
+  return parseCourseSessionDates(elements.payrollSessionDates.value).map((session) => ({
+    ...session,
+    ...(payrollSessionVerificationDraft[payrollSessionDraftKey(session)] || {})
+  }));
 }
 
 function payrollSessionPlanErrors() {
@@ -3656,8 +3668,12 @@ function updatePayrollSessionSummary() {
     renderPayrollSessionHeadcountPreview();
     return;
   }
+  const block = selectedPayrollRosterBlock();
+  const reviewRows = block ? payrollAttendanceReviewRows(block, sessions) : [];
+  const verifiedCount = reviewRows.filter((row) => row.isVerified && !row.verificationError).length;
   const countWarning = expectedSessions && sessions.length !== expectedSessions ? `，與本月堂數 ${expectedSessions} 不同` : '';
-  elements.payrollSessionSummary.textContent = `已輸入 ${formatMoney(sessions.length)} 堂：${firstDate} 到 ${lastDate}${countWarning}`;
+  const calendarStatus = elements.payrollCalendarChecked?.checked ? '行事曆已核對' : '行事曆待核對';
+  elements.payrollSessionSummary.textContent = `已輸入 ${formatMoney(sessions.length)} 堂：${firstDate} 到 ${lastDate}${countWarning}；點名 ${formatMoney(verifiedCount)}/${formatMoney(sessions.length)} 堂完成；${calendarStatus}`;
   renderPayrollSessionHeadcountPreview();
 }
 
@@ -3669,7 +3685,15 @@ function syncPayrollSessionPlanEditor(force = false) {
   }
   sessionPlanEditorKey = key;
   const plan = key ? state.courseSessionPlans[key] : null;
+  payrollSessionVerificationDraft = Object.fromEntries((plan?.sessions || []).map((session) => [
+    payrollSessionDraftKey(session),
+    {
+      verifiedHeadcount: session.verifiedHeadcount ?? '',
+      verificationNote: session.verificationNote || ''
+    }
+  ]));
   elements.payrollSessionDates.value = plan ? sessionDatesToText(plan.sessions || []) : '';
+  if (elements.payrollCalendarChecked) elements.payrollCalendarChecked.checked = plan?.calendarChecked === true;
   updatePayrollSessionSummary();
 }
 
@@ -3712,9 +3736,8 @@ function buildPayrollPreview() {
   const sessionRows = currentPayrollSessionRows();
   const sessionErrors = payrollSessionPlanErrors();
   if (sessionRows.length && sessionErrors.length) return null;
-  const sharePercent = Math.max(0, parseNumber(elements.payrollCalcShare.value));
-  const fixedRate = Math.max(0, parseNumber(elements.payrollCalcFixedRate.value));
   const adjustment = parseNumber(elements.payrollCalcAdjustment.value);
+  const note = elements.payrollCalcNote.value.trim();
   const courseName = block.title || '';
   const rows = (block.rows || []).map((row) => {
     const fields = row.fields || {};
@@ -3747,11 +3770,12 @@ function buildPayrollPreview() {
     };
   }).filter((row) => row.studentName);
 
-  const sessionHeadcounts = buildSessionHeadcountRows(sessionRows, rows.map((row) => ({
+  const calculatedHeadcounts = buildSessionHeadcountRows(sessionRows, rows.map((row) => ({
     name: row.studentName,
     effective: row.effective,
     events: row.events
   })));
+  const sessionHeadcounts = applySessionAttendanceVerification(calculatedHeadcounts, sessionRows);
   const movementSummary = sessionHeadcounts
     .filter((detail) => detail.joinedNames.length || detail.withdrawnNames.length)
     .map((detail) => ({
@@ -3762,8 +3786,16 @@ function buildPayrollPreview() {
     }));
 
   const revenueTotal = rows.reduce((sum, row) => sum + row.revenue, 0);
-  const teacherBase = fixedRate > 0 ? Math.round(fixedRate * sessionCount) : Math.round(revenueTotal * (sharePercent / 100));
+  const method = payrollSettlementMethod(block, payrollSettlementSettings());
+  const teacherBase = sessionHeadcounts.reduce((sum, session) => (
+    sum + payrollAmountForSession(method.rule, session.headcount)
+  ), 0);
   const total = teacherBase + adjustment;
+  const verificationErrors = attendanceVerificationErrors(sessionHeadcounts, {
+    calendarChecked: elements.payrollCalendarChecked?.checked === true
+  });
+  if (!sessionRows.length) verificationErrors.unshift('尚未輸入本月上課日期。');
+  if (adjustment && !note) verificationErrors.push('有人工調整時必須填寫原因。');
 
   return {
     id: nowId('payroll_calc'),
@@ -3774,13 +3806,17 @@ function buildPayrollPreview() {
     rosterSheet: block.teacherSheet,
     sessionCount,
     sessionDates: sessionRows,
-    sharePercent,
-    fixedRate,
+    sharePercent: method.rule.sharePercent || 0,
+    fixedRate: method.rule.fixedSessionRate || 0,
+    payrollRule: method.rule,
+    methodLabel: method.label,
     adjustment,
     revenueTotal,
     teacherBase,
     total,
-    note: elements.payrollCalcNote.value.trim(),
+    note,
+    verificationErrors,
+    readyToSave: verificationErrors.length === 0,
     sessionHeadcounts,
     movementSummary,
     rows
@@ -3808,7 +3844,7 @@ function renderPayrollPreview() {
     summaryCell('老師基礎薪資', payrollPreview.teacherBase),
     summaryCell('調整', payrollPreview.adjustment),
     summaryCell('老師小計', payrollPreview.total)
-  ].join('');
+  ].join('') + `<div class="notice-line ${payrollPreview.readyToSave ? 'success' : 'warning'}">${payrollPreview.readyToSave ? `正式計薪規則：${escapeHtml(payrollPreview.methodLabel)}` : escapeHtml(payrollPreview.verificationErrors.join(' '))}</div>`;
 
   elements.payrollPreviewRows.innerHTML = payrollPreview.rows.length
     ? payrollPreview.rows.map((row) => `
@@ -3823,13 +3859,14 @@ function renderPayrollPreview() {
     `).join('')
     : emptyRow(6);
 
-  elements.savePayrollPreview.disabled = false;
+  elements.savePayrollPreview.disabled = !payrollPreview.readyToSave;
   elements.exportPayrollPreviewCsv.disabled = false;
   elements.exportPayrollPreviewPrint.disabled = false;
   elements.exportPayrollPreviewXls.disabled = false;
 }
 
 function payrollMethodLabel(preview) {
+  if (preview.methodLabel) return preview.methodLabel;
   if (preview.fixedRate > 0) return `固定鐘點 $${formatMoney(preview.fixedRate)} / 堂`;
   return `分潤 ${formatMoney(preview.sharePercent)}%`;
 }
@@ -3847,8 +3884,15 @@ function payrollCloseRows(month) {
   const blocks = getTeacherRosterBlocks();
   const rows = blocks.map((block) => {
     const sessions = payrollSettlementSessionRows(block, month);
+    const plan = state.courseSessionPlans[payrollSessionPlanKey(block.key, month)] || null;
+    const reviewRows = sessions.length
+      ? applySessionAttendanceVerification(payrollHeadcountRowsForBlock(block, month, sessions), sessions)
+      : [];
+    const reviewErrors = sessions.length
+      ? attendanceVerificationErrors(reviewRows, { calendarChecked: plan?.calendarChecked === true })
+      : [];
     const events = payrollBlockEvents(block, month);
-    const status = sessions.length ? '可結算' : '缺堂次';
+    const status = !sessions.length ? '缺堂次' : (reviewErrors.length ? '待核對' : '可結算');
     const rowCount = block.rowCount ?? (block.rows || []).length;
     return {
       status,
@@ -3860,7 +3904,9 @@ function payrollCloseRows(month) {
       sessionCount: sessions.length,
       eventCount: events.length,
       note: sessions.length
-        ? (events.length ? `${formatMoney(events.length)} 筆進退班，結算時會套用。` : '可進月底結算。')
+        ? (reviewErrors.length
+          ? `${formatMoney(reviewErrors.length)} 項未完成：${reviewErrors[0]}`
+          : (events.length ? `${formatMoney(events.length)} 筆進退班，結算時會套用。` : '行事曆與點名人數均已核對。'))
         : '尚未儲存本月上課日期，不會進薪資總表。'
     };
   });
@@ -3883,7 +3929,7 @@ function payrollCloseRows(month) {
     }));
 
   return [...rows, ...payrollOnlySheets].sort((a, b) => {
-    const order = { '需手動': 0, '缺堂次': 1, '可結算': 2 };
+    const order = { '需手動': 0, '缺堂次': 1, '待核對': 2, '可結算': 3 };
     return (order[a.status] ?? 9) - (order[b.status] ?? 9) ||
       a.teacherName.localeCompare(b.teacherName, 'zh-Hant') ||
       a.courseName.localeCompare(b.courseName, 'zh-Hant');
@@ -3895,12 +3941,14 @@ function renderPayrollCloseCheck() {
   const rows = payrollCloseRows(month);
   const readyCount = rows.filter((row) => row.status === '可結算').length;
   const missingCount = rows.filter((row) => row.status === '缺堂次').length;
+  const reviewCount = rows.filter((row) => row.status === '待核對').length;
   const manualCount = rows.filter((row) => row.status === '需手動').length;
   const eventCount = rows.reduce((sum, row) => sum + row.eventCount, 0);
   elements.payrollCloseSummary.innerHTML = [
     `<div class="summary-cell"><strong>${escapeHtml(month)}</strong><span>月份</span></div>`,
     summaryCell('可結算班級', readyCount),
     summaryCell('缺堂次班級', missingCount),
+    summaryCell('待核對班級', reviewCount),
     summaryCell('需手動處理', manualCount),
     summaryCell('本月異動', eventCount)
   ].join('');
@@ -3915,7 +3963,7 @@ function renderPayrollCloseCheck() {
         <td class="money">${formatMoney(row.sessionCount)}</td>
         <td class="money">${formatMoney(row.eventCount)}</td>
         <td>${escapeHtml(row.note)}</td>
-        <td>${row.rosterKey ? `<button class="ghost small" type="button" data-open-payroll-block="${escapeHtml(row.rosterKey)}">${row.status === '缺堂次' ? '處理堂次' : '查看'}</button>` : ''}</td>
+        <td>${row.rosterKey ? `<button class="ghost small" type="button" data-open-payroll-block="${escapeHtml(row.rosterKey)}">${row.status === '可結算' ? '查看' : '處理核對'}</button>` : ''}</td>
       </tr>
     `).join('')
     : emptyRow(9);
@@ -3934,6 +3982,7 @@ function payrollWorkflowRows(month) {
   const importStudentCount = (state.importSnapshot?.students || []).length;
   const manualCount = closeRows.filter((row) => row.status === '需手動').length;
   const missingCount = closeRows.filter((row) => row.status === '缺堂次').length;
+  const reviewCount = closeRows.filter((row) => row.status === '待核對').length;
   const readyCount = closeRows.filter((row) => row.status === '可結算').length;
   const eventCount = closeRows.reduce((sum, row) => sum + row.eventCount, 0);
   const activeSettlement = payrollSettlement?.month === month ? payrollSettlement : null;
@@ -3958,16 +4007,22 @@ function payrollWorkflowRows(month) {
       next: !rosterCount ? '先載入名單資料。' : (missingCount ? '選缺堂次班級，填本月上課日期並儲存。' : '所有可自動計算的班級都有堂次日期。')
     },
     {
+      status: !rosterCount ? '待處理' : (reviewCount ? '待處理' : '完成'),
+      step: '核對行事曆與逐堂點名',
+      metric: rosterCount ? `${formatMoney(readyCount)} 已核對 / ${formatMoney(reviewCount)} 待核對` : '尚未載入',
+      next: !rosterCount ? '先載入名單資料。' : (reviewCount ? '進入待核對班級，確認行事曆並逐堂填入點名人數；差異需寫原因。' : '所有已設定堂次的班級均完成點名核對。')
+    },
+    {
       status: rosterCount ? '完成' : '待處理',
       step: '確認本月進退班',
       metric: rosterCount ? `${formatMoney(eventCount)} 筆本月異動` : '尚未載入',
       next: !rosterCount ? '先載入名單資料。' : (eventCount ? '月結會套用這些進退班；請確認第幾堂或日期正確。' : '若本月有人加入或退出，先在本班本月進退班補上。')
     },
     {
-      status: activeSettlement ? '完成' : '待處理',
+      status: activeSettlement?.readyToLock ? '完成' : '待處理',
       step: '產生月底結算',
       metric: activeSettlement ? `$${formatMoney(activeSettlement.total)} / ${formatMoney(activeSettlement.teachers.length)} 位老師` : '尚未產生',
-      next: activeSettlement ? '檢查老師付款小計與班級明細。' : '堂次補完後按「產生月底結算」。'
+      next: activeSettlement?.readyToLock ? '檢查老師付款小計與班級明細。' : (activeSettlement ? '仍有行事曆或點名核對未完成，先回班級處理。' : '堂次與點名核對完成後按「產生月底結算」。')
     },
     {
       status: savedSnapshot ? '完成' : '待處理',
@@ -4028,6 +4083,7 @@ function renderMonthlyWorkflow() {
   const settlement = activeMonthlySettlement(month);
   const readyCount = closeRows.filter((row) => row.status === '可結算').length;
   const missingCount = closeRows.filter((row) => row.status === '缺堂次').length;
+  const reviewCount = closeRows.filter((row) => row.status === '待核對').length;
   const manualCount = closeRows.filter((row) => row.status === '需手動').length;
   const eventCount = closeRows.reduce((sum, row) => sum + row.eventCount, 0);
   const savedSnapshot = latestPayrollSettlementSnapshot(month);
@@ -4036,6 +4092,7 @@ function renderMonthlyWorkflow() {
     `<div class="summary-cell"><strong>${escapeHtml(month)}</strong><span>結算月份</span></div>`,
     summaryCell('可結算班級', readyCount),
     summaryCell('缺堂次班級', missingCount),
+    summaryCell('待核對班級', reviewCount),
     summaryCell('需手動處理', manualCount),
     summaryCell('本月異動', eventCount),
     summaryCell('目前應付總額', settlement?.total || 0),
@@ -4061,7 +4118,7 @@ function renderMonthlyWorkflow() {
         <td class="money">${formatMoney(row.sessionCount)}</td>
         <td class="money">${formatMoney(row.eventCount)}</td>
         <td>${escapeHtml(row.note)}</td>
-        <td>${row.rosterKey ? `<button class="ghost small" type="button" data-monthly-open-payroll-block="${escapeHtml(row.rosterKey)}">${row.status === '缺堂次' ? '補堂次' : '查看'}</button>` : ''}</td>
+        <td>${row.rosterKey ? `<button class="ghost small" type="button" data-monthly-open-payroll-block="${escapeHtml(row.rosterKey)}">${row.status === '可結算' ? '查看' : '處理核對'}</button>` : ''}</td>
       </tr>
     `).join('')
     : emptyRow(8);
@@ -4082,7 +4139,7 @@ function renderMonthlyWorkflow() {
 
   const hasSettlement = !!(payrollSettlement?.month === month && payrollSettlement.teachers?.length);
   elements.monthlyWorkflowPrintSettlement.disabled = !hasSettlement;
-  elements.monthlyWorkflowSaveSettlement.disabled = !hasSettlement;
+  elements.monthlyWorkflowSaveSettlement.disabled = !hasSettlement || payrollSettlement.readyToLock !== true;
 }
 
 function payrollSettlementSettings() {
@@ -4189,25 +4246,50 @@ function payrollHeadcountRowsForBlock(block, month, sessions) {
   return buildSessionHeadcountRows(sessions, students);
 }
 
+function payrollAttendanceReviewRows(block, sessions = currentPayrollSessionRows()) {
+  const calculatedRows = payrollHeadcountRowsForBlock(block, elements.payrollCalcMonth.value, sessions);
+  return applySessionAttendanceVerification(calculatedRows, sessions);
+}
+
+function updatePayrollRuleSummary() {
+  if (!elements.payrollRuleSummary) return;
+  const block = selectedPayrollRosterBlock();
+  if (!block) {
+    elements.payrollRuleSummary.textContent = '選擇老師名單後，這裡會顯示正式計薪規則。';
+    return;
+  }
+  const method = payrollSettlementMethod(block, payrollSettlementSettings());
+  elements.payrollRuleSummary.innerHTML = `<strong>${escapeHtml(payrollSettlementTeacherName(block))}</strong>｜${escapeHtml(method.label)}。單班試算與月底結算使用同一套規則。`;
+}
+
 function renderPayrollSessionHeadcountPreview() {
   if (!elements.payrollSessionHeadcount) return;
+  updatePayrollRuleSummary();
   const block = selectedPayrollRosterBlock();
   const sessions = currentPayrollSessionRows();
   if (!block || !sessions.length || payrollSessionPlanErrors().length) {
     elements.payrollSessionHeadcount.innerHTML = '<p class="muted">輸入本月上課日期後，這裡會逐堂顯示計薪人數與進退班。</p>';
     return;
   }
-  const rows = payrollHeadcountRowsForBlock(block, elements.payrollCalcMonth.value, sessions);
+  const rows = payrollAttendanceReviewRows(block, sessions);
+  const verifiedCount = rows.filter((row) => row.isVerified && !row.verificationError).length;
   elements.payrollSessionHeadcount.innerHTML = `
+    <div class="attendance-review-toolbar">
+      <p class="muted">點名核對完成 ${formatMoney(verifiedCount)} / ${formatMoney(rows.length)} 堂。系統人數不同時必須填原因。</p>
+      <button class="ghost small" id="payrollApplyCalculatedHeadcounts" type="button">全部帶入系統推算人數</button>
+    </div>
     <div class="table-wrap embedded-table">
       <table>
-        <thead><tr><th>堂次</th><th>日期</th><th>行事曆備註</th><th>計薪人數</th><th>本堂加入</th><th>本堂退出（本堂不計）</th></tr></thead>
+        <thead><tr><th>堂次</th><th>日期</th><th>行事曆備註</th><th>系統推算</th><th>點名確認</th><th>差異</th><th>差異原因</th><th>本堂加入</th><th>本堂退出（本堂不計）</th></tr></thead>
         <tbody>${rows.map((row) => `
-          <tr>
+          <tr class="${row.verificationError ? 'attendance-row-error' : ''}">
             <td>第 ${formatMoney(row.sessionNo)} 堂</td>
             <td>${escapeHtml(row.date)}</td>
             <td>${escapeHtml(row.status || '一般上課')}</td>
-            <td class="money"><strong>${formatMoney(row.headcount)}</strong></td>
+            <td class="money">${formatMoney(row.calculatedHeadcount)}</td>
+            <td><input class="attendance-headcount-input" data-payroll-verified-headcount="${escapeHtml(row.sessionNo)}" type="number" min="0" step="1" inputmode="numeric" value="${row.verifiedHeadcount === null ? '' : escapeHtml(row.verifiedHeadcount)}" aria-label="第 ${escapeHtml(row.sessionNo)} 堂點名確認人數"></td>
+            <td class="attendance-difference ${row.isOverride ? 'has-difference' : ''}">${row.difference === null ? '待核對' : (row.difference === 0 ? '一致' : `${row.difference > 0 ? '+' : ''}${formatMoney(row.difference)}`)}</td>
+            <td><input class="attendance-note-input" data-payroll-verification-note="${escapeHtml(row.sessionNo)}" autocomplete="off" value="${escapeHtml(row.verificationNote)}" placeholder="${row.isOverride ? '必填：例如點名單實到' : '一致可留空'}" aria-label="第 ${escapeHtml(row.sessionNo)} 堂人數差異原因"></td>
             <td>${escapeHtml(row.joinedNames.join('、') || '—')}</td>
             <td>${escapeHtml(row.withdrawnNames.join('、') || '—')}</td>
           </tr>
@@ -4230,6 +4312,8 @@ function compactHeadcountText(details) {
 
 function buildPayrollSettlementClass(block, settings) {
   const sessions = payrollSettlementSessionRows(block, settings.month);
+  const planKey = payrollSessionPlanKey(block.key, settings.month);
+  const plan = planKey ? state.courseSessionPlans[planKey] : null;
   const teacherName = payrollSettlementTeacherName(block);
   const method = payrollSettlementMethod(block, settings);
   const base = {
@@ -4244,7 +4328,11 @@ function buildPayrollSettlementClass(block, settings) {
     headcountText: '未設定',
     status: '未設定堂次日期',
     sessionDetails: [],
-    skippedEventCount: 0
+    skippedEventCount: 0,
+    calendarChecked: false,
+    verificationErrors: ['未設定堂次日期。'],
+    verifiedSessionCount: 0,
+    overrideSessionCount: 0
   };
   if (!sessions.length) return base;
 
@@ -4254,7 +4342,9 @@ function buildPayrollSettlementClass(block, settings) {
   const skippedEventCount = students.reduce((sum, student) => sum + student.skippedEventCount, 0);
   const eventCount = students.reduce((sum, student) => sum + student.eventCount, 0);
 
-  const sessionDetails = buildSessionHeadcountRows(sessions, students).map((session) => {
+  const verifiedRows = applySessionAttendanceVerification(buildSessionHeadcountRows(sessions, students), sessions);
+  const verificationErrors = attendanceVerificationErrors(verifiedRows, { calendarChecked: plan?.calendarChecked === true });
+  const sessionDetails = verifiedRows.map((session) => {
     const sessionNo = Number(session.sessionNo || 0);
     const headcount = session.headcount;
     const amount = payrollAmountForSession(method.rule, headcount);
@@ -4263,6 +4353,11 @@ function buildPayrollSettlementClass(block, settings) {
       date: session.date || '',
       sessionStatus: session.status || '',
       headcount,
+      calculatedHeadcount: session.calculatedHeadcount,
+      verifiedHeadcount: session.verifiedHeadcount,
+      headcountDifference: session.difference,
+      headcountSource: !session.isVerified ? 'system_unverified' : (session.isOverride ? 'attendance_override' : 'attendance_verified'),
+      verificationNote: session.verificationNote,
       joinedNames: session.joinedNames,
       withdrawnNames: session.withdrawnNames,
       amount
@@ -4278,7 +4373,7 @@ function buildPayrollSettlementClass(block, settings) {
     total,
     headcountText: compactHeadcountText(sessionDetails),
     status: [
-      '已計算',
+      verificationErrors.length ? '待完成核對' : '已核對',
       eventCount ? `${formatMoney(eventCount)} 筆異動` : '',
       sessionDetails.some((detail) => detail.sessionStatus) ? '有特殊堂次備註，請覆核' : '',
       skippedEventCount ? `${formatMoney(skippedEventCount)} 筆同名待確認` : ''
@@ -4292,7 +4387,11 @@ function buildPayrollSettlementClass(block, settings) {
         joinedNames: detail.joinedNames,
         withdrawnNames: detail.withdrawnNames
       })),
-    skippedEventCount
+    skippedEventCount,
+    calendarChecked: plan?.calendarChecked === true,
+    verificationErrors,
+    verifiedSessionCount: verifiedRows.filter((row) => row.isVerified && !row.verificationError).length,
+    overrideSessionCount: verifiedRows.filter((row) => row.isOverride).length
   };
 }
 
@@ -4332,6 +4431,8 @@ function buildPayrollSettlementData() {
   const teachers = Array.from(teacherMap.values())
     .sort((a, b) => b.total - a.total || a.teacherName.localeCompare(b.teacherName, 'zh-Hant'));
   const total = teachers.reduce((sum, teacher) => sum + teacher.total, 0);
+  const calculatedClasses = classes.filter((row) => row.sessionCount > 0);
+  const verificationErrors = calculatedClasses.flatMap((row) => row.verificationErrors || []);
   return {
     id: nowId('payroll_settlement'),
     generatedAt: new Date().toISOString(),
@@ -4341,6 +4442,11 @@ function buildPayrollSettlementData() {
     classes,
     calculatedClassCount: classes.filter((row) => row.sessionCount > 0).length,
     missingClassCount: classes.filter((row) => row.sessionCount === 0).length,
+    verifiedSessionCount: calculatedClasses.reduce((sum, row) => sum + Number(row.verifiedSessionCount || 0), 0),
+    sessionCount: calculatedClasses.reduce((sum, row) => sum + Number(row.sessionCount || 0), 0),
+    overrideSessionCount: calculatedClasses.reduce((sum, row) => sum + Number(row.overrideSessionCount || 0), 0),
+    verificationErrorCount: verificationErrors.length,
+    readyToLock: calculatedClasses.length > 0 && verificationErrors.length === 0,
     total
   };
 }
@@ -4467,6 +4573,11 @@ function buildPayrollSettlementFromImportedPayroll() {
     classes: classes.sort((a, b) => a.teacherName.localeCompare(b.teacherName, 'zh-Hant') || a.courseName.localeCompare(b.courseName, 'zh-Hant')),
     calculatedClassCount: classes.length,
     missingClassCount: 0,
+    verifiedSessionCount: classes.reduce((sum, row) => sum + Number(row.sessionCount || 0), 0),
+    sessionCount: classes.reduce((sum, row) => sum + Number(row.sessionCount || 0), 0),
+    overrideSessionCount: 0,
+    verificationErrorCount: 0,
+    readyToLock: teachers.length > 0,
     total
   };
 }
@@ -4485,9 +4596,14 @@ function renderPayrollSettlement() {
     `<div class="summary-cell"><strong>${escapeHtml(payrollSettlement.month)}</strong><span>月份</span></div>`,
     summaryCell('已計算課程', payrollSettlement.calculatedClassCount),
     summaryCell('未設定堂次', payrollSettlement.missingClassCount),
+    `<div class="summary-cell"><strong>${formatMoney(payrollSettlement.verifiedSessionCount || 0)} / ${formatMoney(payrollSettlement.sessionCount || 0)}</strong><span>已核對堂次</span></div>`,
+    summaryCell('人數差異堂次', payrollSettlement.overrideSessionCount || 0),
+    summaryCell('待處理核對', payrollSettlement.verificationErrorCount || 0),
     summaryCell('老師數', payrollSettlement.teachers.length),
     summaryCell('應付總額', payrollSettlement.total)
-  ].join('');
+  ].join('') + (payrollSettlement.readyToLock
+    ? '<div class="notice-line success">行事曆與逐堂點名均已核對，可以儲存月結快照。</div>'
+    : '<div class="notice-line warning">仍有班級尚未核對行事曆或逐堂點名；可先預覽，但不能鎖定月結快照。</div>');
 
   elements.payrollSettlementTeacherRows.innerHTML = payrollSettlement.teachers.length
     ? payrollSettlement.teachers.map((teacher) => `
@@ -4518,7 +4634,7 @@ function renderPayrollSettlement() {
     : emptyRow(7);
 
   elements.printPayrollSettlement.disabled = payrollSettlement.teachers.length === 0;
-  elements.savePayrollSettlement.disabled = payrollSettlement.teachers.length === 0;
+  elements.savePayrollSettlement.disabled = payrollSettlement.teachers.length === 0 || payrollSettlement.readyToLock !== true;
 }
 
 function renderPayrollSettlementArchive() {
@@ -4556,7 +4672,7 @@ function buildPayrollSettlementPrintHtml(settlement) {
     .filter((row) => row.sessionCount > 0)
     .map((row) => {
       const detailText = row.sessionDetails
-        .map((detail) => `第${formatMoney(detail.sessionNo)}堂 ${detail.date}${detail.sessionStatus ? ` [${detail.sessionStatus}]` : ''} ${formatMoney(detail.headcount)}人 $${formatMoney(detail.amount)}`)
+        .map((detail) => `第${formatMoney(detail.sessionNo)}堂 ${detail.date}${detail.sessionStatus ? ` [${detail.sessionStatus}]` : ''} ${formatMoney(detail.headcount)}人${detail.headcountDifference ? `（系統 ${formatMoney(detail.calculatedHeadcount)}，${detail.verificationNote || '差異未說明'}）` : ''} $${formatMoney(detail.amount)}`)
         .join(' / ');
       return `
         <tr>
@@ -4635,7 +4751,7 @@ function buildPayrollSettlementTeacherPrintHtml(settlement, teacherKey) {
   const classRows = teacherClasses
     .map((row) => {
       const detailText = (row.sessionDetails || [])
-        .map((detail) => `第${formatMoney(detail.sessionNo)}堂 ${detail.date}${detail.sessionStatus ? ` [${detail.sessionStatus}]` : ''} ${formatMoney(detail.headcount)}人 $${formatMoney(detail.amount)}`)
+        .map((detail) => `第${formatMoney(detail.sessionNo)}堂 ${detail.date}${detail.sessionStatus ? ` [${detail.sessionStatus}]` : ''} ${formatMoney(detail.headcount)}人${detail.headcountDifference ? `（系統 ${formatMoney(detail.calculatedHeadcount)}，${detail.verificationNote || '差異未說明'}）` : ''} $${formatMoney(detail.amount)}`)
         .join(' / ');
       return `
         <tr>
@@ -6753,6 +6869,55 @@ elements.payrollSessionDates.addEventListener('input', () => {
   renderPayrollPreview();
 });
 
+elements.payrollCalendarChecked?.addEventListener('change', () => {
+  updatePayrollSessionSummary();
+  if (payrollPreview) {
+    payrollPreview = buildPayrollPreview();
+    renderPayrollPreview();
+  }
+});
+
+elements.payrollSessionHeadcount.addEventListener('click', (event) => {
+  if (!event.target.closest('#payrollApplyCalculatedHeadcounts')) return;
+  const block = selectedPayrollRosterBlock();
+  const sessions = currentPayrollSessionRows();
+  if (!block || !sessions.length) return;
+  const rows = payrollHeadcountRowsForBlock(block, elements.payrollCalcMonth.value, sessions);
+  for (const row of rows) {
+    const session = sessions.find((item) => Number(item.sessionNo) === Number(row.sessionNo));
+    if (!session) continue;
+    const key = payrollSessionDraftKey(session);
+    payrollSessionVerificationDraft[key] = {
+      ...(payrollSessionVerificationDraft[key] || {}),
+      verifiedHeadcount: row.headcount
+    };
+  }
+  updatePayrollSessionSummary();
+  if (payrollPreview) {
+    payrollPreview = buildPayrollPreview();
+    renderPayrollPreview();
+  }
+});
+
+elements.payrollSessionHeadcount.addEventListener('change', (event) => {
+  const headcountInput = event.target.closest('[data-payroll-verified-headcount]');
+  const noteInput = event.target.closest('[data-payroll-verification-note]');
+  if (!headcountInput && !noteInput) return;
+  const sessionNo = Number((headcountInput || noteInput).dataset.payrollVerifiedHeadcount || (headcountInput || noteInput).dataset.payrollVerificationNote);
+  const session = currentPayrollSessionRows().find((row) => Number(row.sessionNo) === sessionNo);
+  if (!session) return;
+  const key = payrollSessionDraftKey(session);
+  const draft = payrollSessionVerificationDraft[key] || {};
+  if (headcountInput) draft.verifiedHeadcount = headcountInput.value;
+  if (noteInput) draft.verificationNote = noteInput.value.trim();
+  payrollSessionVerificationDraft[key] = draft;
+  updatePayrollSessionSummary();
+  if (payrollPreview) {
+    payrollPreview = buildPayrollPreview();
+    renderPayrollPreview();
+  }
+});
+
 elements.savePayrollSessionPlan.addEventListener('click', async () => {
   const block = selectedPayrollRosterBlock();
   const key = selectedPayrollSessionPlanKey();
@@ -6770,12 +6935,17 @@ elements.savePayrollSessionPlan.addEventListener('click', async () => {
     rosterSheet: block.teacherSheet,
     courseName: block.title || '',
     teacherName: elements.payrollCalcTeacher.value.trim() || block.teacherSheet,
+    calendarChecked: elements.payrollCalendarChecked?.checked === true,
+    attendanceVerifiedAt: attendanceVerificationErrors(
+      payrollAttendanceReviewRows(block, sessions),
+      { calendarChecked: elements.payrollCalendarChecked?.checked === true }
+    ).length === 0 ? new Date().toISOString() : '',
     sessions
   };
   state.courseSessionPlans[key] = record;
   updatePayrollSessionSummary();
   saveState();
-  setCloudStatus('堂次日期已儲存於本機');
+  setCloudStatus('堂次日期與點名核對已儲存於本機');
   if (payrollSettlement) {
     payrollSettlement = buildPayrollSettlementData();
     renderPayrollSettlement();
@@ -6861,13 +7031,13 @@ elements.previewPayrollRun.addEventListener('click', () => {
 });
 
 elements.savePayrollPreview.addEventListener('click', async () => {
-  if (!payrollPreview) return;
+  if (!payrollPreview?.readyToSave) return;
   const record = {
     ...payrollPreview,
     id: nowId('payroll'),
     createdAt: new Date().toISOString(),
-    rate: payrollPreview.fixedRate || payrollPreview.sharePercent,
-    source: 'roster_preview'
+    rate: payrollPreview.payrollRule?.teacherPerHead || payrollPreview.payrollRule?.baseRate || payrollPreview.payrollRule?.hourlyRate || payrollPreview.payrollRule?.fixedSessionRate || 0,
+    source: 'verified_session_payroll'
   };
   state.payrollRuns.push(record);
   renderAll();
@@ -6972,7 +7142,10 @@ elements.payrollSettlementTeacherRows.addEventListener('click', (event) => {
 });
 
 elements.savePayrollSettlement.addEventListener('click', async () => {
-  if (!payrollSettlement || !payrollSettlement.teachers.length) return;
+  if (!payrollSettlement || !payrollSettlement.teachers.length || payrollSettlement.readyToLock !== true) {
+    setCloudStatus('仍有行事曆或逐堂點名尚未核對，不能儲存月結快照');
+    return;
+  }
   const record = JSON.parse(JSON.stringify({
     ...payrollSettlement,
     id: nowId('payroll_settlement'),

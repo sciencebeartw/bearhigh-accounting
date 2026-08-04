@@ -11,6 +11,7 @@ import {
   resolvePayrollRule
 } from '../public/js/payroll-rules.mjs';
 import {
+  applySessionAttendanceVerification,
   buildSessionHeadcountRows,
   effectiveSessionsForEvents,
   parseCourseSessionDates
@@ -114,4 +115,25 @@ test('Mingxuan structured formula calculates base plus students above threshold'
   });
   assert.equal(payrollAmountForSession(rule, 14), 4500);
   assert.equal(payrollAmountForSession(rule, 20), 6000);
+});
+
+test('Mingxuan payroll uses the attendance-confirmed headcount for each session', () => {
+  const rule = resolvePayrollRule({
+    teacher: {
+      name: '明軒數學',
+      payrollMode: PAYROLL_MODES.mingxuan,
+      baseRate: 4500,
+      threshold: 15,
+      extraPerStudent: 300
+    }
+  });
+  const reviewed = applySessionAttendanceVerification([
+    { sessionNo: 1, date: '2026-07-03', headcount: 41 }
+  ], [
+    { sessionNo: 1, date: '2026-07-03', verifiedHeadcount: 43, verificationNote: '點名單確認' }
+  ]);
+
+  assert.equal(reviewed[0].headcount, 43);
+  assert.equal(reviewed[0].difference, 2);
+  assert.equal(payrollAmountForSession(rule, reviewed[0].headcount), 12900);
 });

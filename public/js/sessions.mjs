@@ -188,3 +188,50 @@ export function buildSessionHeadcountRows(sessionDateRows = [], students = []) {
     };
   });
 }
+
+function optionalHeadcount(value) {
+  if (value === '' || value === null || value === undefined) return null;
+  const parsed = Number(String(value).replace(/,/g, '').trim());
+  if (!Number.isFinite(parsed) || parsed < 0) return null;
+  return Math.round(parsed);
+}
+
+export function applySessionAttendanceVerification(calculatedRows = [], sessionDateRows = []) {
+  const verificationBySession = new Map((sessionDateRows || []).map((session) => [
+    Number(session.sessionNo || 0),
+    session
+  ]));
+
+  return (calculatedRows || []).map((row) => {
+    const verification = verificationBySession.get(Number(row.sessionNo || 0)) || {};
+    const verifiedHeadcount = optionalHeadcount(verification.verifiedHeadcount);
+    const verificationNote = String(verification.verificationNote || '').trim();
+    const calculatedHeadcount = Math.max(0, Number(row.headcount || 0));
+    const difference = verifiedHeadcount === null ? null : verifiedHeadcount - calculatedHeadcount;
+    const isOverride = difference !== null && difference !== 0;
+    return {
+      ...row,
+      calculatedHeadcount,
+      verifiedHeadcount,
+      verificationNote,
+      headcount: verifiedHeadcount === null ? calculatedHeadcount : verifiedHeadcount,
+      difference,
+      isVerified: verifiedHeadcount !== null,
+      isOverride,
+      verificationError: verifiedHeadcount === null
+        ? '尚未核對點名人數'
+        : (isOverride && !verificationNote ? '人數與系統推算不同，請填差異原因' : '')
+    };
+  });
+}
+
+export function attendanceVerificationErrors(rows = [], options = {}) {
+  const errors = [];
+  if (options.calendarChecked === false) errors.push('尚未確認 Google 行事曆堂次。');
+  for (const row of rows || []) {
+    if (!row.verificationError) continue;
+    const prefix = row.date ? `${row.date} ` : `第 ${row.sessionNo || '?'} 堂 `;
+    errors.push(`${prefix}${row.verificationError}。`);
+  }
+  return errors;
+}

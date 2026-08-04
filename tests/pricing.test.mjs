@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import { calculateTuitionAllocation } from '../public/js/pricing.mjs';
 import { validateQuickEnrollmentCourseRows } from '../public/js/quick-enrollment.mjs';
 import {
+  applySessionAttendanceVerification,
+  attendanceVerificationErrors,
   buildSessionHeadcountRows,
   effectiveSessionsForEvents,
   parseCourseSessionDates,
@@ -237,4 +239,36 @@ test('calendar session notes round-trip without silently changing headcount', ()
   assert.equal(rows[1].status, '不收費');
   assert.equal(rows[1].headcount, 1);
   assert.match(sessionDatesToText(sessions), /2026-06-19 \| 不收費/);
+});
+
+test('attendance verification keeps calculated headcount until a checked value is entered', () => {
+  const rows = applySessionAttendanceVerification([
+    { sessionNo: 1, date: '2026-07-02', headcount: 41 }
+  ], [{ sessionNo: 1, date: '2026-07-02', verifiedHeadcount: '' }]);
+
+  assert.equal(rows[0].headcount, 41);
+  assert.equal(rows[0].isVerified, false);
+  assert.match(attendanceVerificationErrors(rows, { calendarChecked: true }).join('\n'), /尚未核對點名人數/);
+});
+
+test('attendance override requires a reason and becomes the payroll headcount', () => {
+  const withoutReason = applySessionAttendanceVerification([
+    { sessionNo: 1, date: '2026-07-02', headcount: 41 }
+  ], [{ sessionNo: 1, date: '2026-07-02', verifiedHeadcount: 43 }]);
+  assert.equal(withoutReason[0].headcount, 43);
+  assert.equal(withoutReason[0].difference, 2);
+  assert.match(attendanceVerificationErrors(withoutReason, { calendarChecked: true }).join('\n'), /差異原因/);
+
+  const withReason = applySessionAttendanceVerification([
+    { sessionNo: 1, date: '2026-07-02', headcount: 41 }
+  ], [{ sessionNo: 1, date: '2026-07-02', verifiedHeadcount: 43, verificationNote: '點名單實到' }]);
+  assert.deepEqual(attendanceVerificationErrors(withReason, { calendarChecked: true }), []);
+});
+
+test('calendar confirmation is required before payroll can be locked', () => {
+  const rows = applySessionAttendanceVerification([
+    { sessionNo: 1, date: '2026-07-02', headcount: 41 }
+  ], [{ sessionNo: 1, date: '2026-07-02', verifiedHeadcount: 41 }]);
+
+  assert.match(attendanceVerificationErrors(rows, { calendarChecked: false }).join('\n'), /Google 行事曆/);
 });

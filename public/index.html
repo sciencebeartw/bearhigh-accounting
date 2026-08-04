@@ -11,7 +11,7 @@
     <link rel="apple-touch-icon" href="./accounting-touch-icon.png">
     <link rel="icon" type="image/png" sizes="192x192" href="./accounting-icon-192.png">
     <link rel="manifest" href="./accounting.webmanifest">
-    <link rel="stylesheet" href="./styles.css?v=20260730_multi_enrollment">
+    <link rel="stylesheet" href="./styles.css?v=20260805_payroll_review">
   </head>
   <body>
     <section class="login-gate" id="loginGate">
@@ -912,7 +912,13 @@
           </label>
           <div class="session-tools wide">
             <div id="payrollSessionSummary" class="muted">選擇老師名單區塊與月份後，可儲存本月堂次日期。</div>
-            <button class="ghost" id="savePayrollSessionPlan" type="button" disabled>儲存堂次日期</button>
+            <div class="session-review-actions">
+              <label class="checkbox-line compact-checkbox">
+                <input id="payrollCalendarChecked" type="checkbox">
+                <span>已核對 Google 行事曆堂次</span>
+              </label>
+              <button class="ghost" id="savePayrollSessionPlan" type="button" disabled>儲存日期與點名核對</button>
+            </div>
           </div>
           <div class="wide session-headcount-preview" id="payrollSessionHeadcount">
             <p class="muted">輸入本月上課日期後，這裡會逐堂顯示計薪人數與進退班。</p>
@@ -953,21 +959,22 @@
             </div>
             <div id="payrollEventList" class="mini-record-list"></div>
           </div>
-          <label>
+          <label hidden>
             <span>分潤比例 %</span>
             <input id="payrollCalcShare" inputmode="decimal" value="50">
           </label>
-          <label>
+          <label hidden>
             <span>固定鐘點 / 堂</span>
             <input id="payrollCalcFixedRate" inputmode="numeric" placeholder="若用鐘點制才填">
           </label>
+          <div class="wide notice-line" id="payrollRuleSummary">選擇老師名單後，這裡會顯示正式計薪規則。</div>
           <label>
-            <span>調整</span>
+            <span>人工調整</span>
             <input id="payrollCalcAdjustment" inputmode="numeric">
           </label>
           <label class="wide">
-            <span>備註</span>
-            <input id="payrollCalcNote" autocomplete="off">
+            <span>備註（有人工調整時必填原因）</span>
+            <input id="payrollCalcNote" autocomplete="off" placeholder="例：補發、扣回或特殊堂次原因">
           </label>
           <div class="actions wide">
             <button class="primary" id="previewPayrollRun" type="button">預覽薪資試算</button>
@@ -1971,6 +1978,6 @@
       </tr>
     </template>
 
-    <script type="module" src="./js/app.mjs?v=20260730_withdrawal_workflow"></script>
+    <script type="module" src="./js/app.mjs?v=20260805_payroll_review"></script>
   </body>
 </html>
