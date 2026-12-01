@@ -4,7 +4,7 @@ const html = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;'
 const known = value => value !== '' && value != null && Number.isFinite(Number(value));
 const number = value => Number(value).toLocaleString('zh-TW',{maximumFractionDigits:2});
 const money = value => known(value) ? '$'+number(value) : '';
-const hoursText = value => known(value) ? Number(value).toFixed(1)+'hr' : '';
+const hoursText = value => known(value) ? Number(value).toLocaleString('zh-TW',{minimumFractionDigits:1,maximumFractionDigits:2})+'hr' : '';
 const dateText = value => String(value || '').replace(/^\d{4}-(\d\d)-(\d\d)$/, (_,m,d)=>Number(m)+'/'+Number(d));
 
 // Names and typography used on the original monthly Numbers tabs.
