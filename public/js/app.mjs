@@ -523,6 +523,10 @@ function normalizeAccountingAccounts() {
   }));
 }
 
+function isCashPayment(payment) {
+  return payment.source !== 'withdrawalReallocation' && payment.source !== 'enrollmentReallocation';
+}
+
 function postedPaymentAmountForReceivable(receivableId) {
   return (state.paymentLedger || [])
     .filter((payment) => payment.receivableId === receivableId && payment.status === 'posted')
@@ -1323,7 +1327,7 @@ function buildStudentCourseFinanceRows(student) {
     const paymentDate = Array.from(new Set([
       enrollment.paymentDate,
       ...(state.paymentLedger || [])
-        .filter((payment) => payment.sourceEnrollmentId === enrollment.id || payment.receivableId === receivable?.id)
+        .filter((payment) => isCashPayment(payment) && (payment.sourceEnrollmentId === enrollment.id || payment.receivableId === receivable?.id))
         .map((payment) => payment.date)
     ].filter(Boolean))).join('、');
     rows.push({
@@ -1775,7 +1779,7 @@ function renderCleanMovementLedger() {
   const courseOptions = courseRows.map((row) => `<option value="${escapeHtml(row.courseName)}" data-course-id="${escapeHtml(row.courseId || '')}" data-enrollment-id="${escapeHtml(row.enrollmentId || '')}">${escapeHtml(row.term || '未分學期')}｜${escapeHtml(row.courseName)}</option>`).join('');
   elements.cleanMovementCourse.innerHTML = courseOptions || '<option value="">這位學生尚無課程</option>';
 
-  const visiblePaymentLedger = (state.paymentLedger || []).filter((payment) => payment.source !== 'withdrawalReallocation');
+  const visiblePaymentLedger = (state.paymentLedger || []).filter(isCashPayment);
   const moneyRows = visiblePaymentLedger.map((payment) => ({
     date: payment.date || payment.createdAt?.slice(0, 10) || '',
     studentName: payment.studentName || '',
@@ -5219,7 +5223,7 @@ function renderPayroll() {
 function accountingSummary() {
   recomputeAllReceivables();
   const activeReceivables = (state.receivables || []).filter((row) => row.status !== 'void');
-  const postedPayments = (state.paymentLedger || []).filter((row) => row.status === 'posted');
+  const postedPayments = (state.paymentLedger || []).filter((row) => row.status === 'posted' && isCashPayment(row));
   const receivableTotal = activeReceivables.reduce((sum, row) => sum + parseNumber(row.amount), 0);
   const paidTotal = postedPayments.reduce((sum, row) => sum + parseNumber(row.amount), 0);
   const balanceTotal = activeReceivables.reduce((sum, row) => sum + parseNumber(row.balance), 0);
@@ -5734,7 +5738,7 @@ function renderAccounting() {
       `).join('')
     : emptyRow(9);
 
-  const visiblePaymentLedger = (state.paymentLedger || []).filter((payment) => payment.source !== 'withdrawalReallocation');
+  const visiblePaymentLedger = (state.paymentLedger || []).filter(isCashPayment);
   elements.paymentLedgerRows.innerHTML = visiblePaymentLedger.length
     ? visiblePaymentLedger
       .slice()
@@ -7650,7 +7654,7 @@ elements.exportReceivablesCsv.addEventListener('click', () => {
 
 elements.exportPaymentLedgerCsv.addEventListener('click', () => {
   const rows = [['日期', '學生', '課程', '付款方式', '入帳科目', '金額', '狀態', '沖銷原收款', '備註']];
-  for (const payment of (state.paymentLedger || []).filter((row) => row.source !== 'withdrawalReallocation')) {
+  for (const payment of (state.paymentLedger || []).filter(isCashPayment)) {
     rows.push([
       payment.date,
       payment.studentName,
