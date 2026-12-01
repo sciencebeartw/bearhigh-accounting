@@ -1,4 +1,4 @@
-import {numbersPayrollHtml} from './numbers-payroll.mjs?v=20261202_numbers_original';
+import {numbersPayrollHtml,draftSessionHours} from './numbers-payroll.mjs?v=20261202_centered_notes';
 import { packageShares, planEnrollmentMoney } from './enrollment-package.mjs';
 import { listBills, findBills, findRoster, monthEvents, rosterTabs, read115Roster, changesSince, billMovementDate, billingCourseName, calendarCourseHint, calendarGrade } from './google-accounting.mjs?v=20261202_payroll_hours';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.5/firebase-app.js';
@@ -3919,7 +3919,9 @@ function buildPayrollPreview() {
     effective: row.effective,
     events: row.events
   })));
-  const sessionHeadcounts = applySessionAttendanceVerification(calculatedHeadcounts, sessionRows);
+  const sessionHeadcounts = applySessionAttendanceVerification(calculatedHeadcounts, sessionRows).map(row => ({
+    ...row,...draftSessionHours(month,row,block,payrollSettlementTeacherName(block),payrollPrintCourseName(block))
+  }));
   const movementSummary = sessionHeadcounts
     .filter((detail) => detail.joinedNames.length || detail.withdrawnNames.length)
     .map((detail) => ({
@@ -4454,6 +4456,11 @@ function compactHeadcountText(details) {
   return `${formatMoney(first)} -> ${formatMoney(last)} 人（${formatMoney(min)}-${formatMoney(max)}）`;
 }
 
+function payrollPrintCourseName(block) {
+  return block.course ? [calendarGrade(block.course.cohort), block.course.courseName]
+      .filter((part, index) => part && (index || !block.course.courseName?.includes(part))).join('') : block.title;
+}
+
 function buildPayrollSettlementClass(block, settings) {
   const sessions = payrollSettlementSessionRows(block, settings.month);
   const planKey = payrollSessionPlanKey(block.key, settings.month);
@@ -4464,8 +4471,7 @@ function buildPayrollSettlementClass(block, settings) {
     rosterKey: block.key,
     teacherName,
     courseName: block.title || '',
-    printCourseName: block.course ? [calendarGrade(block.course.cohort), block.course.courseName]
-      .filter((part, index) => part && (index || !block.course.courseName?.includes(part))).join('') : block.title,
+    printCourseName: payrollPrintCourseName(block),
     payrollRule: method.rule,
     methodKind: method.kind,
     methodLabel: method.label,
@@ -4500,7 +4506,7 @@ function buildPayrollSettlementClass(block, settings) {
       date: session.date || '',
       sessionStatus: session.status || '',
       courseTitle: session.courseTitle || '',
-      hours: session.hours ?? (parseNumber(block.course?.hoursPerSession || block.teacher?.hoursPerSession) || null),
+      ...draftSessionHours(settings.month,session,block,teacherName,base.printCourseName),
       headcount,
       calculatedHeadcount: session.calculatedHeadcount,
       verifiedHeadcount: session.verifiedHeadcount,

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { numbersPayrollHtml } from '../public/js/numbers-payroll.mjs';
+import { numbersPayrollHtml, draftSessionHours } from '../public/js/numbers-payroll.mjs';
 
 const perHead = { mode:'per_head', headRate:670, teacherPerHead:335, sharePercent:50 };
 const guarantee = { mode:'mingxuan', baseRate:4500, threshold:15, extraPerStudent:300 };
@@ -24,14 +24,14 @@ test('一位薪資歸屬老師合併多班與舊快照的不同計薪方式，�
   assert.match(report,/<td>6\.0hr<\/td>.*\$8,150/);
 });
 
-test('舊快照保留缺少時數的空格、課程名稱及人工調整後的原月結總計',()=>{
+test('舊快照標記缺少時數、課程名稱及人工調整後的原月結總計',()=>{
   const c = course('高二數學 <補課>',{},200,10);
   delete c.sessionDetails[0].hours;
   const report = numbersPayrollHtml({month:'2026-11',classes:[c],teachers:[{teacherName:'甲師',total:300}],total:300});
   assert.match(report,/高二數學 &lt;補課&gt;/);
-  assert.match(report,/空白時數/);
+  assert.match(report,/月合計待核/);
   assert.match(report,/相差 \$100/);
-  assert.match(report,/<td>總計<\/td><td><\/td><td><\/td><td><\/td><td>\$300/);
+  assert.match(report,/<td>總計<\/td><td>待核<\/td><td><\/td><td><\/td><td>\$300/);
 });
 
 test('未核點名與入退班姓名跟著該堂，舊快照也能由異動摘要補出姓名',()=>{
@@ -41,8 +41,18 @@ test('未核點名與入退班姓名跟著該堂，舊快照也能由異動摘�
   const out=numbersPayrollHtml({month:'2026-11',classes:[c],teachers:[{teacherName:'甲師',total:335}],total:335});
   const [slip,audit] = out.split('<section class="audit">');
   assert.match(slip,/<td>1人<\/td>/);
-  assert.doesNotMatch(slip,/示例甲|示例乙|待核點名/);
+  assert.match(slip,/<footer>.*11\/5　測試班　入班　示例甲　退班　示例乙/);
+  assert.doesNotMatch(slip.split('<footer>')[0],/示例甲|示例乙/);
   assert.match(audit,/<td>11\/5<\/td><td>測試班<\/td><td>1人<\/td><td>待核點名。入班　示例甲。退班　示例乙（本堂起不計）/);
   assert.match(out,/border-collapse: separate; border-spacing: 0/);
   assert.match(out,/font: 10pt Arial,"PingFang TC"/);
+});
+
+test('行事曆時數優先，只有已核實同班的十一月草稿可採前月時數',()=>{
+  const resolve=(month,title,hours,block={})=>draftSessionHours(month,{courseTitle:title,hours},block,'明軒數學','');
+  assert.deepEqual(resolve('2026-11','高一明軒數學19',2.5),{hours:2.5});
+  assert.deepEqual(resolve('2026-11','高一明軒數學19',null),{hours:3,hoursSource:'10 月同班 Numbers 紀錄'});
+  assert.equal(resolve('2026-11','高一明軒數學19',null,{course:{hoursPerSession:2}}).hours,2);
+  assert.equal(resolve('2026-11','高一竹中數學19',null).hours,null);
+  assert.equal(resolve('2026-12','高一明軒數學19',null).hours,null);
 });

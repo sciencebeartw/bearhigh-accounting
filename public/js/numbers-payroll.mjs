@@ -23,6 +23,29 @@ function printTitle(title, teacher) {
   return compact || title;
 }
 
+// Verified regular class durations in the October Numbers tables. Use these
+// only for new November drafts, when the session has no recorded duration.
+const octoberThreeHourClasses = new Map([
+  ['周逸',['高一化學','高二化學','高三學測化學','高三學測地科','自然科學班']],
+  ['粘立',['高一物理','高二物理','高三學測物理']],
+  ['黃浩',['高一數學','高一竹中數學','高二數學','學測數學']],
+  ['明軒',['高一數學','高二數學','高二竹中數學','學測數學']],
+  ['小楊',['高一英文','高二英文','高三學測英文']]
+]);
+
+export function draftSessionHours(month, detail, block, teacherName, courseName) {
+  if (known(detail.hours) && Number(detail.hours)>0) return {hours:Number(detail.hours)};
+  for (const settings of [block.course,block.teacher]) {
+    if (Number(settings?.hoursPerSession)>0) return {hours:Number(settings.hoursPerSession),hoursSource:'課程或老師設定'};
+  }
+  if (month === '2026-11') {
+    const teacher = [...octoberThreeHourClasses.keys()].find(t=>teacherName===t || teacherName===originalSlips[t].label);
+    const title = printTitle(detail.courseTitle || courseName || '',teacher).replace(/\d+$/,'').trim();
+    if (octoberThreeHourClasses.get(teacher)?.includes(title)) return {hours:3,hoursSource:'10 月同班 Numbers 紀錄'};
+  }
+  return {hours:null};
+}
+
 function priceColumns(row) {
   const rule = row.payrollRule || {};
   if (row.rateHeaders) return row.rateHeaders;
@@ -75,7 +98,7 @@ function payeeTable(settlement, name, total, label) {
   }
   const first = priceColumns(classes[0] || {});
   let previous = first, hours = 0, allHoursKnown = true;
-  const rows = [], notes = [], attendance = [];
+  const rows = [], notes = [], attendance = [], changes = new Set(), hourSources = new Map();
   classes.forEach((c,index)=>{
     const columns = priceColumns(c);
     if (index) rows.push('<tr class="gap">'+cells(Array(7).fill(''))+'</tr>');
@@ -95,6 +118,10 @@ function payeeTable(settlement, name, total, label) {
       const withdrawn = [...new Set([...(d.withdrawnNames || []),...movements.flatMap(m=>m.withdrawnNames || [])])];
       if (joined.length) review.push('入班　'+joined.join('、'));
       if (withdrawn.length) review.push('退班　'+withdrawn.join('、')+'（本堂起不計）');
+      if (joined.length || withdrawn.length) changes.add([values[0],values[1],
+        joined.length && '入班　'+joined.join('、'),withdrawn.length && '退班　'+withdrawn.join('、')+'（本堂起不計）'].filter(Boolean).join('　'));
+      if (d.hoursSource) hourSources.set(d.hoursSource,(hourSources.get(d.hoursSource) || 0)+1);
+      if (!known(d.hours ?? c.payrollRule?.hoursPerSession)) values[2]='待核';
       rows.push('<tr'+(original.secondaryFont?.test(values[1]) ? ' class="alternate-course-font"' : '')+'>'+cells(values)+'</tr>');
       const duration = d.hours ?? c.payrollRule?.hoursPerSession;
       if (known(duration)) hours += Number(duration);
@@ -109,14 +136,15 @@ function payeeTable(settlement, name, total, label) {
     }
     for (const m of c.movementSummary || []) {
       if (c.sessionDetails?.some(d => d.date === m.date && (!m.sessionNo || !d.sessionNo || m.sessionNo === d.sessionNo))) continue;
-      const changes = [m.joinedNames?.length && '加入 '+m.joinedNames.join('、'),m.withdrawnNames?.length && '退出 '+m.withdrawnNames.join('、')].filter(Boolean);
-      if (changes.length) notes.push([dateText(m.date),c.printCourseName || c.courseName,...changes].join('　'));
+      const actions = [m.joinedNames?.length && '入班 '+m.joinedNames.join('、'),m.withdrawnNames?.length && '退班 '+m.withdrawnNames.join('、')].filter(Boolean);
+      if (actions.length) changes.add([dateText(m.date),c.printCourseName || c.courseName,...actions].join('　'));
     }
   });
   if (classes.length && original.trailingGap) rows.push('<tr class="gap">'+cells(Array(7).fill(''))+'</tr>');
   const classTotal = classes.reduce((sum,c)=>sum+Number(c.total || 0),0);
   if (known(total) && classTotal!==total) notes.push('原月結總計與班級小計合計相差 '+money(total-classTotal)+'，此表保留原月結總計。');
-  if (!allHoursKnown && classes.length) notes.push('空白時數為原紀錄未提供，合計時數留白。');
+  const hoursNotes = [...hourSources].map(([source,count])=>count+' 堂時數依'+source+'暫列，請核對。');
+  if (!allHoursKnown && classes.length) hoursNotes.push('部分堂次缺少時數，月合計待核。');
   if (classes.some(c=>c.verificationErrors?.length)) notes.push('堂次或點名待覆核。');
   const title = String(settlement.month || '').replace(/^(\d{4})-(\d\d)$/,(_,y,m)=>y+'年'+Number(m)+'月 堂數');
   const widths = first[0] === '保底鐘點'
@@ -128,10 +156,12 @@ function payeeTable(settlement, name, total, label) {
     cells(['班級','堂數','小計'],'th')+'</tr></thead><tbody>'+subtotals+
     '</tbody></table><p>製表　＿＿＿＿　　覆核　＿＿＿＿　　老師確認　＿＿＿＿</p></details>';
   const sheet = '<section class="payee">'+(label?'<p class="example">'+html(label)+'</p>':'')+
-    '<table class="salary" style="width:'+widthTotal.toFixed(3)+'pt"><caption>'+html(title)+'</caption><colgroup>'+widths.map(w=>'<col style="width:'+w+'pt">').join('')+
+    '<div class="salary-block" style="width:'+widthTotal.toFixed(3)+'pt"><table class="salary"><caption>'+html(title)+'</caption><colgroup>'+widths.map(w=>'<col style="width:'+w+'pt">').join('')+
     '</colgroup><thead><tr>'+headers(first)+'</tr></thead><tbody>'+rows.join('')+
-    '<tr class="total">'+cells([original.label || name,'總計',classes.length && allHoursKnown ? hoursText(hours) : '','',previous[1]==='人數津貼'?'總計':'',money(total),''])+
-    '</tr></tbody></table></section>';
+    '<tr class="total">'+cells([original.label || name,'總計',classes.length && allHoursKnown ? hoursText(hours) : '待核','',previous[1]==='人數津貼'?'總計':'',money(total),''])+
+    '</tr></tbody></table><footer><strong>本月進退班</strong>'+
+    (changes.size ? [...changes].map(t=>'<p>'+html(t)+'</p>').join('') : '<p>本表未記錄入退班異動。</p>')+
+    hoursNotes.map(t=>'<p>'+html(t)+'</p>').join('')+'</footer></div></section>';
   const audit = '<section class="audit"><h2>'+html(name)+'　點名與異動核對</h2>'+
     (attendance.length ? '<table><thead><tr>'+cells(['日期','課程','計薪人數','核對與異動'],'th')+'</tr></thead><tbody>'+attendance.join('')+'</tbody></table>' : '')+
     notes.map(t=>'<p class="note">'+html(t)+'</p>').join('')+supplement+'</section>';
@@ -159,6 +189,9 @@ export function numbersPayrollHtml(settlement, {teacherName, example=''}={}) {
     caption { font-size: 13pt; font-weight: normal; line-height: 19pt; text-align: center }
     td, th { font-weight: normal; text-align: center; vertical-align: middle; border-right: .75pt solid #404040; border-bottom: .75pt solid #404040; padding: .2em }
     .salary { font: 10pt Arial,"PingFang TC",sans-serif }
+    .salary-block { margin-inline: auto }
+    .salary-block footer { margin-top: 12pt; font: 11pt/1.45 Arial,"PingFang TC",sans-serif; overflow-wrap: anywhere; break-inside: avoid }
+    .salary-block footer p { margin: 2pt 0 }
     .salary td, .salary th { height: 17pt; line-height: 1.1; padding: 0 1pt; overflow-wrap: anywhere }
     .salary .gap td { height: 13.67pt }
     .alternate-course-font td:nth-child(2) { font-family: Helvetica,"PingFang TC",sans-serif }
