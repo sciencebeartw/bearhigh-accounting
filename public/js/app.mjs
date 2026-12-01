@@ -60,6 +60,7 @@ const firebaseApp = initializeApp(firebaseConfig);
 const auth = getAuth(firebaseApp);
 const database = getDatabase(firebaseApp);
 const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
 const state = loadState();
 let clearArmedUntil = 0;
 let currentUser = null;
@@ -5049,6 +5050,7 @@ function renderAuth(user) {
   elements.loginGate.hidden = !!user;
   elements.appShell.hidden = !user;
   elements.loginGateStatus.textContent = email || '尚未登入';
+  elements.loginGateSignIn.textContent = 'Google 登入';
   elements.authStatus.textContent = email || '尚未登入';
   elements.signInGoogle.hidden = !!user;
   elements.signOutGoogle.hidden = !user;
@@ -8726,6 +8728,14 @@ onAuthStateChanged(auth, (user) => {
   renderAuth(user);
   if (user) {
     loadCloudImportSnapshot({ afterLoadTab: 'monthly-workflow' }).catch((error) => {
+      if (currentUser?.uid !== user.uid) return;
+      if (/permission[ _-]?denied/i.test([error.code, error.message].join(' '))) {
+        elements.appShell.hidden = true;
+        elements.loginGate.hidden = false;
+        elements.loginGateSignIn.textContent = '選擇其他 Google 帳號';
+        elements.loginGateStatus.textContent = '這個帳號沒有高中帳務權限。請改選原本的帳務管理員帳號。';
+        return;
+      }
       setCloudStatus(`雲端讀取失敗：${error.code || error.message}`);
     });
   }
