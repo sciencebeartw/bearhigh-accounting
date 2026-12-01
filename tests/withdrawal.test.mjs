@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   buildReceivableReallocation,
   calculateWithdrawalRefund,
+  remainingWithdrawalPrice,
   distributeRemainingTuition,
   withdrawalPerSessionAmount
 } from '../public/js/withdrawal.mjs';
@@ -79,4 +80,14 @@ test('a refund larger than the withdrawn subject credit first transfers the whol
     {id:'drop',paidAmount:3000,amount:1000},
     {id:'keep',paidAmount:24000,amount:18000}
   ],'drop',8000), [{fromReceivableId:'keep',toReceivableId:'drop',amount:6000}]);
+});
+
+
+test('退科沿用原方案，特殊價不覆蓋一般單科價', () => {
+  const standard = {total:21600};
+  const custom = {total:18000};
+  assert.equal(remainingWithdrawalPrice(standard,[custom],''),standard);
+  assert.equal(remainingWithdrawalPrice(standard,[custom],'學測組合'),custom);
+  assert.equal(remainingWithdrawalPrice(standard,[],'學測組合'),null);
+  assert.equal(remainingWithdrawalPrice(null,[custom, {total:17000}],'學測組合'),null);
 });

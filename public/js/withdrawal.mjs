@@ -80,3 +80,9 @@ export function buildReceivableReallocation(rows = [], refundTargetId = '', refu
   }
   return transfers;
 }
+
+
+export function remainingWithdrawalPrice(standardRule, configuredRules, originalPriceId) {
+  if (!originalPriceId && standardRule) return standardRule;
+  return configuredRules.length === 1 ? configuredRules[0] : null;
+}

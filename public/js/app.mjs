@@ -40,9 +40,10 @@ import { mergeCleanTeacherRows } from './clean-teacher-rows.mjs';
 import {
   buildReceivableReallocation,
   calculateWithdrawalRefund,
+  remainingWithdrawalPrice,
   distributeRemainingTuition,
   withdrawalPerSessionAmount
-} from './withdrawal.mjs';
+} from './withdrawal.mjs?v=20261202_price_family';
 import {
   buildClassTransferRecords,
   transferCourseSubject,
@@ -5699,8 +5700,7 @@ function withdrawalCourseGroup(receivable) {
     ? { label: '無剩餘科目', total: 0 }
     : packagePricingRules.find((rule) => rule.count === remainingReceivables.length && priceFamily && rule.label.startsWith(priceFamily));
   const configured=state.termPrices.filter(p=>p.term===targetCourse.term && sameCourseSet(p.courseIds,remainingReceivables.map(r=>r.courseId)));
-  if (configured.length===1) remainingRule=configured[0];
-  else if (configured.length>1) remainingRule=null;
+  if (remainingReceivables.length) remainingRule = remainingWithdrawalPrice(remainingRule, configured, receivable.termPriceId);
   return { targetEnrollment, targetCourse, receivables, remainingReceivables, packageRule, remainingRule };
 }
 
@@ -5752,7 +5752,9 @@ function refundPlan() {
   const accepted = data.refundStage === 'accepted';
   const invalidTracking = calculation.refundAmount>0 && (!data.receivedDate || data.receivedDate>todayIso() || (!accepted && (!data.remittedDate || data.remittedDate<data.receivedDate || data.remittedDate>todayIso())));
   const hasPendingRefund = state.refundCases.some(r=>r.studentId===receivable.studentId && r.stage!=='posted');
-  const exceedsPaid = calculation.refundAmount > paidTotal;
+  const availableForRefund = parseNumber(receivable.paidAmount) + remainingAllocations.reduce(
+    (sum, item) => sum + Math.max(0, parseNumber(item.row.paidAmount) - item.amount), 0);
+  const exceedsPaid = calculation.refundAmount > availableForRefund;
   const canSubmit = !exceedsPaid && !invalidTracking && !hasPendingRefund && !missingDate && !needsSessionCount && !sessionCountMismatch && !sessionPlanMismatch && !exceedsCourseSessions && !needsManualRemainingTuition && !needsRefundMethodReview;
   return {
     receivable,
@@ -5953,7 +5955,7 @@ function renderRefundPreview() {
     </div>
     ${plan.packageRule ? `<p class="muted compact-note">原合報：${escapeHtml(plan.packageRule.label)}；退班後：${escapeHtml(plan.remainingRule?.label || '需人工確認學費')}。</p>` : ''}
     ${plan.remainingAllocations.length ? `<div class="mini-list">${plan.remainingAllocations.map(({ row, amount }) => `<div class="mini-row"><strong>${escapeHtml(row.courseName || '')}</strong><span>退班後應收 ${formatMoney(amount)}</span></div>`).join('')}</div>` : ''}
-    ${plan.exceedsPaid ? '<div class="notice-line warning">退款金額高於已收，請先核對原款。</div>' : ''}
+    ${plan.exceedsPaid ? '<div class="notice-line warning">退款高於本退款科目與可轉分攤的已收金額，請先核對原款及剩餘科目學費。</div>' : ''}
     ${plan.invalidTracking ? '<div class="notice-line warning">請確認受理日；已退款案件需填實際退款日。</div>' : ''}
     ${plan.hasPendingRefund ? '<div class="notice-line warning">此學生已有待處理退款，請先核對退款追蹤。</div>' : ''}
     ${plan.missingDate ? '<div class="notice-line warning">請填退班生效日；這一天是第一堂不再計入老師薪資人數的日期。</div>' : ''}
