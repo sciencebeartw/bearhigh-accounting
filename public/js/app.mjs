@@ -1,3 +1,4 @@
+import { packageShares, planEnrollmentMoney } from './enrollment-package.mjs';
 import { listBills, findBills, findRoster, monthEvents, rosterTabs, read115Roster, changesSince, billMovementDate, billingCourseName, calendarCourseHint, calendarGrade } from './google-accounting.mjs';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.5/firebase-app.js';
 import {
@@ -13,6 +14,7 @@ import {
 import {
   get,
   getDatabase,
+  runTransaction,
   ref,
   set,
   update
@@ -94,6 +96,9 @@ state.accountingAccounts ||= defaultAccountingAccounts();
 state.receivables ||= [];
 state.paymentLedger ||= [];
 state.auditLogs ||= [];
+state.termPrices ||= [];
+state.refundCases ||= [];
+state.operationVersions={};
 state.importSnapshot ||= null;
 
 function defaultAccountingAccounts() {
@@ -388,6 +393,7 @@ function saveState() {
     receivables: state.receivables,
     paymentLedger: state.paymentLedger,
     auditLogs: state.auditLogs,
+    termPrices: state.termPrices, refundCases: state.refundCases,
     importSnapshot: null
   };
   const draftCount = state.tuitionPayments.length +
@@ -1068,7 +1074,7 @@ function mergeByIdIntoState(key, rows) {
     existing.set(row.id, {
       ...(existing.get(row.id) || {}),
       ...row,
-      createdAt: existing.get(row.id)?.createdAt || row.createdAt
+      ...(existing.get(row.id)?.createdAt ? {createdAt:existing.get(row.id).createdAt} : {})
     });
   }
   state[key] = Array.from(existing.values());
@@ -1203,8 +1209,10 @@ function receivableForEnrollment(enrollmentId) {
 function studentCourseWithdrawalInfo(student, courseName, receivable = null) {
   if (receivable?.withdrawal) {
     const withdrawal = receivable.withdrawal;
+    const tracked = state.refundCases.find(row => row.id === withdrawal.id);
+    const stageLabel = {accepted:'待退款', remitted:'已退款待入帳', posted:'已入帳'}[tracked?.stage] || '退';
     return {
-      label: `${withdrawal.date || ''} 第 ${withdrawal.withdrawSessionNo || ''} 堂退；已上 ${formatMoney(withdrawal.sessionsTaken)} 堂；退 ${formatMoney(withdrawal.refundAmount)}`,
+      label: `${withdrawal.date || ''} 第 ${withdrawal.withdrawSessionNo || ''} 堂退；已上 ${formatMoney(withdrawal.sessionsTaken)} 堂；${stageLabel} ${formatMoney(withdrawal.refundAmount)}`,
       amount: parseNumber(withdrawal.refundAmount),
       date: withdrawal.date || ''
     };
@@ -1906,9 +1914,128 @@ function applyQuickEnrollmentGeneralPackage() {
   renderQuickEnrollmentPreview();
 }
 
+function sameCourseSet(left, right) {
+  return left.length === right.length && left.every(id => right.includes(id));
+}
+
+function renderTermPrices() {
+  const form = document.querySelector('#termPriceForm');
+  const select = document.querySelector('#priceTerm');
+  const courses = state.manualCourses.filter(c => !c.archived && c.term);
+  const terms = [...new Set(courses.map(c => c.term))].sort().reverse();
+  const selected = select.value;
+  select.replaceChildren(...terms.map(term => new Option(term,term)));
+  if (terms.includes(selected)) select.value = selected;
+  const list = document.querySelector('#priceCourses');
+  const checked = new Set([...list.querySelectorAll(':checked')].map(c => c.value));
+  const drafts = new Map([...list.querySelectorAll('[data-price-share]')].map(input => [input.dataset.priceShare, input.value]));
+  list.innerHTML = courses.filter(c => c.term === select.value).map(c =>
+    '<label><input type="checkbox" value="'+escapeHtml(c.id)+'" '+(checked.has(c.id)?'checked':'')+'>'+escapeHtml([c.cohort,c.courseName].join('｜'))+'<input type="number" min="1" step="1" value="'+escapeHtml(drafts.get(c.id) || '')+'" data-price-share="'+escapeHtml(c.id)+'" aria-label="'+escapeHtml(c.courseName)+'的分攤金額" placeholder="留空平均分攤"></label>').join('');
+  const matching = state.termPrices.filter(p => p.term === select.value);
+  document.querySelector('#priceList').innerHTML = matching.map(p =>
+    '<button type="button" data-edit-price="'+escapeHtml(p.id)+'">'+escapeHtml(p.label)+'｜'+formatMoney(p.total)+' 元・編輯</button>').join(' ');
+  const mode = elements.quickEnrollmentPricingMode;
+  const current = mode.value;
+  for (const opt of [...mode.options]) if (opt.value.startsWith('price:')) opt.remove();
+  for (const price of state.termPrices) mode.add(new Option(price.term+'｜'+price.label+' '+formatMoney(price.total),'price:'+price.id));
+  if ([...mode.options].some(o => o.value===current)) mode.value=current;
+}
+
+function enrollmentPricing(rows) {
+  const mode = elements.quickEnrollmentPricingMode.value;
+  const studentId = elements.quickEnrollmentStudent.value;
+  const terms = new Set(rows.map(r => r.course?.term));
+  const live = state.receivables.filter(r => studentId && r.studentId === studentId && !r.withdrawal && r.status !== 'void' && !r.archived);
+  if (rows.some(row => live.some(r => r.courseId === row.courseId))) throw Error('本次科目已有應收；請先查原收款與首堂，避免重複收費。');
+  const rule = state.termPrices.find(p => 'price:'+p.id === mode);
+  const prior = mode === 'manual' ? [] : live.filter(r => {
+    const c = manualCoursesById().get(r.courseId);
+    const enrollment = state.manualCourseEnrollments.find(e => e.id === r.enrollmentId);
+    return c && !c.archived && (rule || !r.termPriceId) && terms.has(c.term) && !['archived','withdrawn'].includes(enrollment?.status) &&
+      (rule ? rule.courseIds.includes(c.id) : rows.some(row => row.course.cohort===c.cohort && /暑期/.test(c.sourceGroup||'')===/暑期/.test(row.course.sourceGroup||'')));
+  });
+  const groups = new Set(prior.map(r => r.enrollmentPackageId).filter(Boolean));
+  if (live.some(r => groups.has(r.enrollmentPackageId) && !prior.includes(r))) {
+    throw Error('此組合只涵蓋原套餐的一部分，請先核對全組課程與金額。');
+  }
+  const ids = [...prior.map(r => r.courseId), ...rows.map(r => r.courseId)];
+  const targets = new Map(rows.map(r => [r.courseId, Number(r.tuitionAmount)]));
+  let total;
+  if (rule) {
+    if (terms.size!==1 || !terms.has(rule.term) || !sameCourseSet(ids,rule.courseIds)) throw Error('已報與新選的課程必須符合這個學期的套餐組合。');
+    total=rule.total;
+  } else if (mode==='general_current' && prior.length) {
+    if (terms.size!==1 || ids.length>4) throw Error('一般加科請選同學期、一至四科；其他組合請選對應套餐。');
+    const totals=PRICING_RULES.versions.current_21600_24.packages;
+    if (prior.reduce((s,r)=>s+r.amount,0)!==totals[prior.length]) throw Error('原科含特殊折扣；請核對原單並設定對應課程的套餐總價。');
+    total=totals[ids.length];
+  }
+  if (total!==undefined) {
+    const shares=packageShares(total,ids.length);
+    ids.forEach((id,i)=>targets.set(id,rule?.allocations?.[id] ?? shares[i]));
+  }
+  const money=planEnrollmentMoney(prior,rows.map(r=>({courseId:r.courseId})),targets,!!elements.quickEnrollmentForm.elements.paymentDate.value);
+  if (prior.length && state.refundCases.some(r=>r.studentId===studentId && r.stage!=='posted')) throw Error('請先核對這位學生待處理的退款，再調整原款分攤。');
+  return {prior,targets,money,rule};
+}
+
+function renderPackageImpact(rows) {
+  const box=document.querySelector('#packageImpact');
+  const submit=elements.quickEnrollmentForm.querySelector('[type=submit]');
+  box.textContent='';submit.disabled=false;
+  if (!rows.length) return null;
+  try {
+    const plan=enrollmentPricing(rows);
+    if (plan.prior.length || plan.rule) {
+      for (const row of rows) {
+        const target=plan.targets.get(row.courseId);
+        elements.quickEnrollmentCourses.querySelector('[data-quick-course-id="'+CSS.escape(row.courseId)+'"] [data-quick-tuition]').value=target;
+        row.tuitionAmount=target;
+      }
+      const names=manualCoursesById();
+      box.textContent=plan.money.rows.map(r=>names.get(r.courseId)?.courseName+' '+formatMoney(r.target)+' 元').join('、')+
+        '｜原已收 '+formatMoney(plan.prior.reduce((s,r)=>s+r.paidAmount,0))+' 元｜本次應補 '+formatMoney(plan.money.due)+' 元'+
+        plan.money.transfers.map(t=>'｜原款由'+names.get(t.from)?.courseName+'轉至'+names.get(t.to)?.courseName+' '+formatMoney(t.amount)+' 元').join('');
+      box.className='wide notice-line';
+    }
+    return plan;
+  } catch(error) {box.textContent=error.message;box.className='wide notice-line warning';submit.disabled=true;return null;}
+}
+
+document.querySelector('#priceTerm').addEventListener('change',()=>{document.querySelector('#termPriceForm').removeAttribute('data-edit');document.querySelector('#priceCourses').replaceChildren();renderTermPrices();});
+document.querySelector('#priceList').addEventListener('click',event=>{
+  const price=state.termPrices.find(p=>p.id===event.target.closest('[data-edit-price]')?.dataset.editPrice);
+  if (!price) return;
+  const form=document.querySelector('#termPriceForm');
+  form.dataset.edit=price.id;form.elements.label.value=price.label;form.elements.total.value=price.total;
+  for (const input of form.querySelectorAll('input[type=checkbox]')) input.checked=price.courseIds.includes(input.value);
+  for (const input of form.querySelectorAll('[data-price-share]')) input.value=price.allocations?.[input.dataset.priceShare] ?? '';
+});
+document.querySelector('#termPriceForm').addEventListener('submit',async event=>{
+  event.preventDefault();
+  const form=event.currentTarget, result=document.querySelector('#priceResult');
+  const courseIds=[...form.querySelectorAll('input:checked')].map(c=>c.value).sort();
+  const term=document.querySelector('#priceTerm').value,label=form.elements.label.value.trim(),total=Number(form.elements.total.value);
+  if (!courseIds.length || !label || !Number.isSafeInteger(total) || total<courseIds.length) {result.textContent='請選適用課程，並確認名稱與總價。';return;}
+  const existing=state.termPrices.find(p=>p.term===term && p.label===label);
+  const price={id:form.dataset.edit || existing?.id || nowId('price'),term,label,total,courseIds,updatedAt:new Date().toISOString()};
+  const shares=courseIds.map(id=>form.querySelector('[data-price-share="'+CSS.escape(id)+'"]').value.trim());
+  if (shares.some(Boolean)) {
+    if (shares.some(v=>!v || !Number.isSafeInteger(Number(v)) || Number(v)<=0) || shares.reduce((s,v)=>s+Number(v),0)!==total) {result.textContent='請逐科填寫分攤，合計須等於套餐總價。';return;}
+    price.allocations=Object.fromEntries(courseIds.map((id,i)=>[id,Number(shares[i])]));
+  } else price.allocations=Object.fromEntries(courseIds.map((id,i)=>[id,packageShares(total,courseIds.length)[i]]));
+  if (existing && existing.id!==price.id) {result.textContent='同學期已有這個方案名稱。';return;}
+  if (!currentUser) {result.textContent='請先登入高中帳務。';return;}
+  const save=form.querySelector('[type=submit]');save.disabled=true;
+  try {await saveCloudRecordsBatch({termPrices:[price]});mergeByIdIntoState('termPrices',[price]);form.reset();delete form.dataset.edit;renderAll();result.textContent='已儲存 '+label+'，歷史應收保留原價。';}
+  catch(error){result.textContent='儲存失敗：'+error.message;}finally{save.disabled=false;}
+});
+
 function renderQuickEnrollmentPreview() {
   if (!elements.quickEnrollmentSummary) return;
   const selectedRows = quickEnrollmentCourseRowsFromForm();
+  const packagePlan=renderPackageImpact(selectedRows);
+  if (selectedRows.length && !packagePlan) { elements.quickEnrollmentSummary.replaceChildren(); return; }
   if (!selectedRows.length) {
     elements.quickEnrollmentSummary.innerHTML = '<div class="notice-line">先勾選本次報名科目；系統會在這裡預覽各科收入、老師名單與計薪起算日。</div>';
     return;
@@ -1922,7 +2049,7 @@ function renderQuickEnrollmentPreview() {
     ? `<div class="notice-line warning">${validation.errors.map(escapeHtml).join('<br>')}</div>`
     : '';
   elements.quickEnrollmentSummary.innerHTML = `
-    <div class="notice-line"><strong>本次 ${validation.rows.length} 科，共 ${formatMoney(validation.totalTuition)}</strong><br>${teacherRows.map(escapeHtml).join('<br>')}<br>送出後會一次更新各科名單、應收、收款與計薪異動。</div>
+    <div class="notice-line"><strong>新進班 ${validation.rows.length} 科，分攤 ${formatMoney(validation.totalTuition)}</strong><br>${teacherRows.map(escapeHtml).join('<br>')}<br>送出後會一次更新各科名單、應收、收款與計薪異動。</div>
     ${issues}`;
 }
 
@@ -5102,8 +5229,12 @@ function mergeRecordsById(localRows, remoteRows) {
 
 async function loadCloudManualRecords() {
   if (!currentUser) return;
+  await recoverInterruptedStudentBatches();
   const snapshot = await get(accountingRef('manual'));
   const manual = snapshot.val() || {};
+  state.operationVersions=manual.operationVersions || {};
+  state.termPrices=Object.values(manual.termPrices || {});
+  state.refundCases=Object.values(manual.refundCases || {});
   state.tuitionPayments = mergeRecordsById(state.tuitionPayments, Object.values(manual.tuitionPayments || {}));
   state.membershipEvents = mergeRecordsById(state.membershipEvents, Object.values(manual.membershipEvents || {}));
   state.classTransfers = mergeRecordsById(state.classTransfers, Object.values(manual.classTransfers || {}));
@@ -5231,7 +5362,7 @@ function accountingSummary() {
     .filter((row) => row.status === 'overdue')
     .reduce((sum, row) => sum + parseNumber(row.balance), 0);
   const currentMonth = currentMonthIso();
-  const monthIncome = postedPayments
+  const monthIncome = postedPayments.filter(p=>p.incomeAccountId!=='excess_clearing')
     .filter((row) => String(row.date || '').startsWith(currentMonth))
     .reduce((sum, row) => sum + parseNumber(row.amount), 0);
   return { activeReceivables, postedPayments, receivableTotal, paidTotal, balanceTotal, overdueTotal, monthIncome };
@@ -5249,7 +5380,7 @@ function renderMiniReport(rows) {
 
 function buildAccountingReports() {
   const { activeReceivables, postedPayments } = accountingSummary();
-  const income = postedPayments.reduce((sum, payment) => sum + parseNumber(payment.amount), 0);
+  const income = postedPayments.filter(p=>p.incomeAccountId!=='excess_clearing').reduce((sum, payment) => sum + parseNumber(payment.amount), 0);
   const salaryExpense = (state.payrollRuns || []).reduce((sum, row) => sum + parseNumber(row.total), 0);
   const profitLoss = [
     ['學費收入', income],
@@ -5282,7 +5413,7 @@ function buildAccountingReports() {
   const aging = Array.from(agingBuckets.entries());
 
   const incomeByMonth = new Map();
-  for (const payment of postedPayments) {
+  for (const payment of postedPayments.filter(p=>p.incomeAccountId!=='excess_clearing')) {
     const key = `${String(payment.date || '').slice(0, 7) || '未填月份'}｜${accountName(payment.incomeAccountId || 'income_tuition')}`;
     incomeByMonth.set(key, (incomeByMonth.get(key) || 0) + parseNumber(payment.amount));
   }
@@ -5555,7 +5686,8 @@ function withdrawalCourseGroup(receivable) {
   });
   const receivables = enrollments
     .map((enrollment) => receivableForEnrollment(enrollment.id))
-    .filter((row) => row && row.status !== 'void');
+    .filter((row) => row && row.status !== 'void' &&
+      (receivable.enrollmentPackageId ? row.enrollmentPackageId === receivable.enrollmentPackageId : !row.enrollmentPackageId));
   if (!receivables.some((row) => row.id === receivable.id)) receivables.push(receivable);
   const remainingReceivables = receivables.filter((row) => row.id !== receivable.id);
   const recordedTotal = receivables.reduce((sum, row) => sum + parseNumber(row.amount), 0);
@@ -5563,9 +5695,12 @@ function withdrawalCourseGroup(receivable) {
   const priceFamily = packageRule?.label.startsWith('新制')
     ? '新制'
     : (packageRule?.label.startsWith('舊制') ? '舊制' : '');
-  const remainingRule = remainingReceivables.length === 0
+  let remainingRule = remainingReceivables.length === 0
     ? { label: '無剩餘科目', total: 0 }
     : packagePricingRules.find((rule) => rule.count === remainingReceivables.length && priceFamily && rule.label.startsWith(priceFamily));
+  const configured=state.termPrices.filter(p=>p.term===targetCourse.term && sameCourseSet(p.courseIds,remainingReceivables.map(r=>r.courseId)));
+  if (configured.length===1) remainingRule=configured[0];
+  else if (configured.length>1) remainingRule=null;
   return { targetEnrollment, targetCourse, receivables, remainingReceivables, packageRule, remainingRule };
 }
 
@@ -5584,7 +5719,8 @@ function refundPlan() {
   const matchedSession = data.date
     ? (sessionPlan?.sessions || []).find((session) => normalizeIsoDate(session.date) >= normalizeIsoDate(data.date))
     : null;
-  const matchedSessionNo = Math.max(0, Math.round(parseNumber(matchedSession?.sessionNo)));
+  // Payroll sessionNo restarts each month. Only a term-wide ordinal may determine tuition.
+  const matchedSessionNo = Math.max(0, Math.round(parseNumber(matchedSession?.termSessionNo)));
   const withdrawSessionNo = manualWithdrawSessionNo || matchedSessionNo || (sessionsTakenInputProvided ? manualSessionsTaken + 1 : 0);
   const sessionsTaken = sessionsTakenInputProvided ? manualSessionsTaken : Math.max(0, withdrawSessionNo - 1);
   const listPricePerSession = Math.max(0, parseNumber(data.listPricePerSession)) || Math.round(parseNumber(group.targetCourse?.refundUnitPrice)) || 1000;
@@ -5606,17 +5742,21 @@ function refundPlan() {
     Math.max(0, parseNumber(receivable.originalAmount || receivable.amount)),
     earnedAmount
   );
-  const remainingAllocations = distributeRemainingTuition(remainingTuition, group.remainingReceivables);
+  const remainingAllocations = !remainingInputProvided && group.remainingRule?.allocations ? group.remainingReceivables.map(row=>({row,amount:group.remainingRule.allocations[row.courseId]})) : distributeRemainingTuition(remainingTuition, group.remainingReceivables);
   const missingDate = !data.date;
   const needsSessionCount = !sessionsTakenInputProvided && !withdrawSessionNo;
   const sessionCountMismatch = sessionsTakenInputProvided && manualWithdrawSessionNo > 0 && manualSessionsTaken !== manualWithdrawSessionNo - 1;
   const sessionPlanMismatch = manualWithdrawSessionNo > 0 && matchedSessionNo > 0 && manualWithdrawSessionNo !== matchedSessionNo;
   const exceedsCourseSessions = sessionsTaken > totalSessions || withdrawSessionNo > totalSessions + 1;
   const needsRefundMethodReview = calculation.refundAmount > 0 && data.method === '無退費';
-  const canSubmit = !missingDate && !needsSessionCount && !sessionCountMismatch && !sessionPlanMismatch && !exceedsCourseSessions && !needsManualRemainingTuition && !needsRefundMethodReview;
+  const accepted = data.refundStage === 'accepted';
+  const invalidTracking = calculation.refundAmount>0 && (!data.receivedDate || data.receivedDate>todayIso() || (!accepted && (!data.remittedDate || data.remittedDate<data.receivedDate || data.remittedDate>todayIso())));
+  const hasPendingRefund = state.refundCases.some(r=>r.studentId===receivable.studentId && r.stage!=='posted');
+  const exceedsPaid = calculation.refundAmount > paidTotal;
+  const canSubmit = !exceedsPaid && !invalidTracking && !hasPendingRefund && !missingDate && !needsSessionCount && !sessionCountMismatch && !sessionPlanMismatch && !exceedsCourseSessions && !needsManualRemainingTuition && !needsRefundMethodReview;
   return {
     receivable,
-    ...group,
+    ...group, accepted, exceedsPaid, invalidTracking, hasPendingRefund, receivedDate:data.receivedDate, remittedDate:data.remittedDate, reference:data.reference || '',
     date: data.date || '',
     method: data.method || '轉帳退費',
     withdrawSessionNo,
@@ -5648,8 +5788,143 @@ function refundPlan() {
   };
 }
 
+// A browser lock keeps two tabs on this device from replaying the same journal.
+// The server revision excludes a second device until the atomic update completes.
+function studentJournalPrefix(uid) {
+  return 'bearhigh.pendingStudent.' + uid + '.';
+}
+
+async function recoverInterruptedStudentBatches() {
+  const user = currentUser;
+  if (!user) return;
+  const prefix = studentJournalPrefix(user.uid);
+  const keys = Object.keys(localStorage).filter(key => key.startsWith(prefix));
+  for (const key of keys) {
+    await navigator.locks.request(key, async () => {
+      const journal = JSON.parse(localStorage.getItem(key));
+      if (!journal || user.uid !== currentUser?.uid) return;
+      const {id, token, next, records} = journal;
+      const server = (await get(accountingRef('manual/operationVersions/' + id))).val();
+      if (server?.token === token) {
+        if (user.uid !== currentUser?.uid) throw Error('請用原帳號恢復未完成的帳務。');
+        await saveCloudRecordsBatch({...records, operationVersions:[next]});
+      }
+      localStorage.removeItem(key);
+    });
+  }
+}
+
+async function enrollmentStudentId(cohort, name) {
+  // The intake form already requires one record per normalized name and cohort.
+  const input = JSON.stringify([cohort, name].map(normalizedCompareText));
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
+  return 'manual_student_' + [...new Uint8Array(hash)].map(byte => byte.toString(16).padStart(2,'0')).join('');
+}
+
+async function commitStudentBatch(studentId, records) {
+  const uid = currentUser?.uid;
+  if (!uid) throw Error('請先登入高中帳務。');
+  if (!navigator.locks) throw Error('請在支援帳務同步的新版 Safari 或 Chrome 開啟本頁。');
+  const id = safeFirebaseKey(studentId);
+  const key = studentJournalPrefix(uid) + id;
+  const expected = state.operationVersions[id]?.revision || 0;
+  await navigator.locks.request(key, async () => {
+    if (localStorage.getItem(key)) throw Error('請重新載入，恢復上次未完成的同步。');
+    const pointer = accountingRef('manual/operationVersions/' + id);
+    const token = nowId('operation');
+    const next = {id, revision:expected+1, completedToken:token};
+    localStorage.setItem(key, JSON.stringify({id, token, next, records}));
+    const lock = await runTransaction(pointer, current => {
+      if (current && (current.token || current.revision !== expected)) return;
+      return {id, revision:expected, token};
+    }, {applyLocally:false});
+    if (!lock.committed) {
+      localStorage.removeItem(key);
+      throw Error('此學生帳務已變更或正在同步，請重新載入後核對。');
+    }
+    if (uid !== currentUser?.uid) throw Error('請用原帳號恢復未完成的帳務。');
+    await saveCloudRecordsBatch({...records, operationVersions:[next]});
+    state.operationVersions[id] = next;
+    localStorage.removeItem(key);
+  });
+}
+
+function refundControlledPayment(payment) {
+  return ['enrollmentReallocation','withdrawalReallocation','withdrawalRefund','excessRefund','excessDeposit'].includes(payment.source);
+}
+
+function renderRefundTracking() {
+  const select=document.querySelector('#refundCase'), selected=select.value;
+  const stages={accepted:'已受理，待退款',remitted:'已退款，待入帳',posted:'已入帳'};
+  const rows=[...state.refundCases].sort((a,b)=>Number(a.stage==='posted')-Number(b.stage==='posted') || b.receivedDate.localeCompare(a.receivedDate));
+  select.replaceChildren(...rows.map(r=>new Option([r.studentName,r.courseName,formatMoney(r.amount)+' 元',stages[r.stage]].join('｜'),r.id)));
+  if (rows.some(r=>r.id===selected)) select.value=selected;
+  const r=rows.find(row=>row.id===select.value);
+  const form=document.querySelector('#refundTracking');
+  form.elements.date.value=r?.remittedDate || '';
+  form.elements.date.disabled=!r || r.stage!=='accepted';
+  document.querySelector('#refundRemit').disabled=r?.stage!=='accepted';
+  document.querySelector('#refundPost').disabled=r?.stage!=='remitted';
+  document.querySelector('#refundStatus').textContent=r?
+    ['受理 '+r.receivedDate,r.effectiveDate?'退班 '+r.effectiveDate:'保留在班',r.remittedDate?'退款 '+r.remittedDate:'',r.postedDate?'登帳 '+r.postedDate:'',r.reference].filter(Boolean).join('｜'):'目前沒有退款案件。';
+}
+
+async function advanceRefund(stage) {
+  const r=state.refundCases.find(r=>r.id===document.querySelector('#refundCase').value);
+  const date=document.querySelector('#refundTracking').elements.date.value;
+  const status=document.querySelector('#refundStatus');
+  if (!r || (stage==='remitted'?r.stage!=='accepted':r.stage!=='remitted')) return;
+  if (stage==='remitted' && (!date || date<r.receivedDate || date>todayIso())) {status.textContent='請填實際退款日，核對受理日與今日日期。';return;}
+  document.querySelector('#refundRemit').disabled=true;document.querySelector('#refundPost').disabled=true;
+  const revised={...r,stage,...(stage==='remitted'?{remittedDate:date}:{postedDate:todayIso()})};
+  const batch={refundCases:[revised]};
+  if (stage==='posted') {
+    const ar=receivableById(r.receivableId);
+    if ((!ar && r.kind!=='standaloneExcess') || state.paymentLedger.some(p=>p.id===r.payment.id)) {renderRefundTracking();status.textContent='請重新核對原應收及退款流水。';return;}
+    batch.paymentLedger=[{...r.payment,date:r.remittedDate}];
+    if (ar) {
+    const paid=postedPaymentAmountForReceivable(ar.id)-r.amount;
+    if (paid<0) {renderRefundTracking(); status.textContent='退款超過目前該科已收，請先核對原收款。';return;}
+    const balance=Math.max(0,ar.amount-paid);
+    batch.receivables=[{...ar,paidAmount:paid,balance,status:balance===0?'paid':paid?'partial':'open',updatedAt:new Date().toISOString()}];
+    }
+  }
+  try {
+    await commitStudentBatch(r.studentId,batch);
+    for (const [kind,rows] of Object.entries(batch)) mergeByIdIntoState(kind,rows);
+    renderAll();
+  } catch(error){renderRefundTracking();status.textContent='退款進度未確認：'+error.message;}
+}
+document.querySelector('#excessForm').addEventListener('submit',async event=>{
+  event.preventDefault();
+  const form=event.currentTarget,data=Object.fromEntries(new FormData(form)),out=document.querySelector('#excessResult');
+  const found=getStudents().filter(s=>studentName(s)===data.name.trim());
+  if (found.length!==1) {out.textContent='請核對完整姓名；同名需先確認學生身分。';return;}
+  const student=found[0],amount=Number(data.amount),reference=data.reference.trim();
+  if (!Number.isSafeInteger(amount) || amount<=0 || !reference || data.depositDate>data.received || data.received>todayIso()) {out.textContent='請核對原款、受理日期、金額與來源參照。';return;}
+  if (state.refundCases.some(r=>r.studentId===student.id && r.reference===reference)) {out.textContent='這筆參照已有受理紀錄，請查退款追蹤。';return;}
+  const existing=state.receivables.filter(r=>r.studentId===student.id && r.status!=='void' && !r.withdrawal && postedPaymentAmountForReceivable(r.id)-r.amount>=amount);
+  const linked=data.source==='ledger';
+  const pending=state.refundCases.some(r=>r.studentId===student.id && r.stage!=='posted');
+  if ((linked && (existing.length!==1 || pending)) || (!linked && existing.length)) {out.textContent='請先核對原款：已有溢收時需唯一對應到 App 應收，並先處理待退款案件。';return;}
+  const id=nowId('excess'),ar=linked?existing[0]:null,now=new Date().toISOString();
+  const base={studentId:student.id,studentName:studentName(student),courseName:ar?.courseName || '溢繳暫收',receivableId:ar?.id || '',status:'posted',assetAccountId:'bank_main',incomeAccountId:linked?'income_tuition':'excess_clearing',note:reference,createdAt:now};
+  const r={id,kind:linked?'linkedExcess':'standaloneExcess',studentId:student.id,studentName:base.studentName,courseName:base.courseName,receivableId:base.receivableId,amount,reference,receivedDate:data.received,stage:'accepted',payment:{...base,id:id+'_refund',amount:-amount,method:'溢繳退回',source:'excessRefund'}};
+  const batch={refundCases:[r]};
+  if (!linked) batch.paymentLedger=[{...base,id:id+'_deposit',amount,date:data.depositDate,method:'轉帳',source:'excessDeposit'}];
+  const btn=form.querySelector('button');btn.disabled=true;
+  try {await commitStudentBatch(student.id,batch);for(const [kind,rows] of Object.entries(batch))mergeByIdIntoState(kind,rows);form.reset();renderAll();document.querySelector('#refundCase').value=id;renderRefundTracking();out.textContent='已受理，學生繼續在班。';}
+  catch(error){out.textContent=error.message;}finally{btn.disabled=false;}
+});
+document.querySelector('#refundCase').addEventListener('change',renderRefundTracking);
+document.querySelector('#refundRemit').addEventListener('click',()=>advanceRefund('remitted'));
+document.querySelector('#refundPost').addEventListener('click',()=>advanceRefund('posted'));
+
 function renderRefundPreview() {
   if (!elements.refundPreview) return;
+  const form=elements.withdrawalRefundForm;
+  if (!form.elements.receivedDate.value) form.elements.receivedDate.value=todayIso();
+  form.elements.remittedDate.disabled=form.elements.refundStage.value==='accepted';
   const plan = refundPlan();
   const submitButton = elements.withdrawalRefundForm.querySelector('button[type="submit"]');
   if (!plan) {
@@ -5674,10 +5949,13 @@ function renderRefundPreview() {
       <div><strong>老師名單</strong><span>${escapeHtml(teacherText)}；保留歷史列並標成已退班</span></div>
       <div><strong>退班生效</strong><span>${escapeHtml(plan.date || '尚未填日期')}；${escapeHtml(affectedSessionText)}起不計老師薪資人數</span></div>
       <div><strong>已上堂數</strong><span>${formatMoney(plan.sessionsTaken)} 堂 × ${formatMoney(plan.listPricePerSession)} = ${formatMoney(plan.earnedAmount)}</span></div>
-      <div><strong>帳務結果</strong><span>退班科目收入改為 ${formatMoney(plan.retainedCourseRevenue)}；${plan.refundAmount > 0 ? `另建 ${formatMoney(plan.refundAmount)} 退費流水` : '不建立退費流水，只記退班'}</span></div>
+      <div><strong>帳務結果</strong><span>退班科目收入改為 ${formatMoney(plan.retainedCourseRevenue)}；${plan.refundAmount > 0 ? `${plan.accepted?'建立待退款案件':'建立已退款流水'} ${formatMoney(plan.refundAmount)} 元` : '不建立退費流水，只記退班'}</span></div>
     </div>
     ${plan.packageRule ? `<p class="muted compact-note">原合報：${escapeHtml(plan.packageRule.label)}；退班後：${escapeHtml(plan.remainingRule?.label || '需人工確認學費')}。</p>` : ''}
     ${plan.remainingAllocations.length ? `<div class="mini-list">${plan.remainingAllocations.map(({ row, amount }) => `<div class="mini-row"><strong>${escapeHtml(row.courseName || '')}</strong><span>退班後應收 ${formatMoney(amount)}</span></div>`).join('')}</div>` : ''}
+    ${plan.exceedsPaid ? '<div class="notice-line warning">退款金額高於已收，請先核對原款。</div>' : ''}
+    ${plan.invalidTracking ? '<div class="notice-line warning">請確認受理日；已退款案件需填實際退款日。</div>' : ''}
+    ${plan.hasPendingRefund ? '<div class="notice-line warning">此學生已有待處理退款，請先核對退款追蹤。</div>' : ''}
     ${plan.missingDate ? '<div class="notice-line warning">請填退班生效日；這一天是第一堂不再計入老師薪資人數的日期。</div>' : ''}
     ${plan.needsSessionCount ? '<div class="notice-line warning">目前沒有可對應的堂次日期。請填「從第幾堂開始不計」或「已上堂數」。</div>' : ''}
     ${plan.sessionCountMismatch ? '<div class="notice-line warning">「已上堂數」應等於「退班堂次 − 1」，請核對兩個欄位。</div>' : ''}
@@ -5752,7 +6030,7 @@ function renderAccounting() {
           <td>${escapeHtml(accountName(payment.assetAccountId))}</td>
           <td class="money">${formatMoney(payment.amount)}</td>
           <td>${escapeHtml(payment.voidedAt ? '已沖銷' : payment.reversalOf ? '沖銷' : '入帳')}</td>
-          <td><button class="danger small" type="button" data-void-payment="${escapeHtml(payment.id)}" ${payment.status !== 'posted' || payment.reversalOf || payment.voidedAt ? 'disabled' : ''}>作廢收款</button></td>
+          <td><button class="danger small" type="button" data-void-payment="${escapeHtml(payment.id)}" ${payment.status !== 'posted' || payment.reversalOf || payment.voidedAt || refundControlledPayment(payment) ? 'disabled' : ''}>作廢收款</button></td>
         </tr>
       `).join('')
     : emptyRow(8);
@@ -5920,6 +6198,8 @@ function renderImport() {
 }
 
 function renderAll() {
+  renderTermPrices();
+  renderRefundTracking();
   renderCleanStudentLedger();
   renderCleanTeacherLedger();
   renderCleanMovementLedger();
@@ -6324,8 +6604,12 @@ elements.quickEnrollmentApplyPackage?.addEventListener('click', () => {
 
 elements.quickEnrollmentForm?.addEventListener('submit', async (event) => {
   event.preventDefault();
+  if (elements.quickEnrollmentForm.dataset.saving) return;
   const data = Object.fromEntries(new FormData(elements.quickEnrollmentForm).entries());
-  const validation = validateQuickEnrollmentCourseRows(quickEnrollmentCourseRowsFromForm());
+  const inputRows=quickEnrollmentCourseRowsFromForm();
+  const plan=renderPackageImpact(inputRows);
+  if (!plan) return;
+  const validation=validateQuickEnrollmentCourseRows(inputRows);
   if (validation.errors.length) {
     elements.quickEnrollmentSummary.innerHTML = `<div class="notice-line warning">${validation.errors.map(escapeHtml).join('<br>')}</div>`;
     return;
@@ -6363,7 +6647,7 @@ elements.quickEnrollmentForm?.addEventListener('submit', async (event) => {
       return;
     }
     student = {
-      id: nowId('manual_student'),
+      id: await enrollmentStudentId(data.cohort, data.studentName),
       source: 'manual',
       createdAt: now,
       updatedAt: now,
@@ -6379,7 +6663,6 @@ elements.quickEnrollmentForm?.addEventListener('submit', async (event) => {
       }
     };
     if (!student.profile.name) return;
-    mergeByIdIntoState('manualStudents', [student]);
     recordsByKind.manualStudents = [student];
   } else {
     student = {
@@ -6394,13 +6677,12 @@ elements.quickEnrollmentForm?.addEventListener('submit', async (event) => {
         motherPhone: String(data.parentPhone || student.profile?.motherPhone || '').trim()
       }
     };
-    mergeByIdIntoState('manualStudents', [student]);
     recordsByKind.manualStudents = [student];
   }
 
-  const packageNote = data.pricingMode === 'general_current' && selectedCourses.length > 1
+  const packageNote = plan.rule?.label || (data.pricingMode === 'general_current' && selectedCourses.length > 1
     ? `一般合報 ${selectedCourses.length} 科`
-    : data.pricingMode === 'manual' ? '逐科人工確認' : '';
+    : data.pricingMode === 'manual' ? '逐科人工確認' : '');
   const enrollments = [];
   const receivables = [];
   const membershipEvents = [];
@@ -6431,10 +6713,11 @@ elements.quickEnrollmentForm?.addEventListener('submit', async (event) => {
       month: firstClassDate.slice(0, 7), date: firstClassDate, sessionNo: '',
       studentName: studentName(student), studentId: student.id, action: '加入', note: ['新生／加科入班', note].filter(Boolean).join('；')
     };
-    const payment = data.paymentDate ? {
+    const cash=plan.money.rows.find(item=>item.courseId===course.id).cash;
+    const payment = cash > 0 ? {
       id: paymentIdForEnrollment(enrollment.id), receivableId: receivable.id, source: 'dailyEnrollmentInitial', sourceEnrollmentId: enrollment.id,
       studentId: student.id, studentName: studentName(student), courseName: course.courseName,
-      date: data.paymentDate, amount: tuitionAmount, method: data.paymentMethod || '轉帳',
+      date: data.paymentDate, amount: cash, method: data.paymentMethod || '轉帳',
       assetAccountId: data.paymentMethod === '現金' ? 'cash_on_hand' : 'bank_main', incomeAccountId: 'income_tuition',
       note: ['入班同步收款', note].filter(Boolean).join('；'), status: 'posted', createdAt: now, updatedAt: now
     } : null;
@@ -6449,29 +6732,43 @@ elements.quickEnrollmentForm?.addEventListener('submit', async (event) => {
     if (payment) payments.push(payment);
   }
 
-  state.manualCourseEnrollments.push(...enrollments);
-  state.receivables.push(...receivables);
-  state.membershipEvents.push(...membershipEvents);
-  state.auditLogs.push(...audits);
-  state.paymentLedger.push(...payments);
-  receivables.forEach(recomputeReceivable);
-  recordsByKind.manualCourseEnrollments = enrollments;
-  recordsByKind.receivables = receivables;
-  recordsByKind.membershipEvents = membershipEvents;
-  recordsByKind.auditLogs = audits;
-  if (payments.length) recordsByKind.paymentLedger = payments;
-
+  const packageId = nowId('package');
+  const packageFields = {enrollmentPackageId:packageId, termPriceId:plan.rule?.id || ''};
+  for (const row of receivables) Object.assign(row,packageFields);
+  const accounts=new Map(receivables.map(r=>[r.courseId,r]));
+  for (const original of plan.prior) {
+    const target=plan.targets.get(original.courseId);
+    const revised={...original,...packageFields,amount:target,discountAmount:Math.max(0,parseNumber(original.originalAmount || original.amount)-target),updatedAt:now};
+    accounts.set(revised.courseId,revised);receivables.push(revised);
+    const old=state.manualCourseEnrollments.find(e=>e.id===original.enrollmentId);
+    if (old) enrollments.push({...old,tuitionAmount:target,updatedAt:now});
+    const oldCash=plan.money.rows.find(r=>r.courseId===revised.courseId).cash;
+    if (oldCash) payments.push({id:nowId('payment'),receivableId:revised.id,studentId:student.id,studentName:studentName(student),courseName:revised.courseName,date:data.paymentDate,amount:oldCash,method:data.paymentMethod,assetAccountId:data.paymentMethod==='現金'?'cash_on_hand':'bank_main',incomeAccountId:'income_tuition',source:'enrollmentBalance',status:'posted',createdAt:now});
+  }
+  for (const transfer of plan.money.transfers) {
+    for (const [courseId,amount] of [[transfer.from,-transfer.amount],[transfer.to,transfer.amount]]) {
+      const r=accounts.get(courseId);
+      payments.push({id:nowId('allocation'),receivableId:r.id,studentId:student.id,studentName:studentName(student),courseName:r.courseName,
+        date:data.paymentDate || selectedCourses[0].firstClassDate,amount,method:'加科合報內部重分攤',assetAccountId:'ar_tuition',incomeAccountId:'income_tuition',source:'enrollmentReallocation',status:'posted',createdAt:now});
+    }
+  }
+  for (const r of receivables) {
+    const line=plan.money.rows.find(row=>row.courseId===r.courseId);
+    r.paidAmount=line.paid;r.balance=r.amount-line.paid;r.status=r.balance===0?'paid':line.paid?'partial':'open';
+  }
+  Object.assign(recordsByKind,{manualCourseEnrollments:enrollments,receivables,membershipEvents,auditLogs:audits,paymentLedger:payments});
+  const button=elements.quickEnrollmentForm.querySelector('[type=submit]');button.disabled=true;
+  elements.quickEnrollmentForm.dataset.saving = 'true';
+  try {await commitStudentBatch(student.id, recordsByKind);}
+  catch(error){elements.quickEnrollmentSummary.textContent='入班未確認：'+error.message;button.disabled=false;return;}
+  finally { delete elements.quickEnrollmentForm.dataset.saving; }
+  for (const [kind,rows] of Object.entries(recordsByKind)) mergeByIdIntoState(kind,rows);
   selectedCleanStudentId = student.id;
-  const successText = `${studentName(student)} 已一次加入 ${selectedCourses.length} 科（${selectedCourses.map((row) => row.course.courseName).join('、')}），各科已同步老師名單與計薪起算日${data.paymentDate ? `；${data.paymentDate} 已記總收款 ${formatMoney(validation.totalTuition)}` : ''}。`;
+  const successText = `${studentName(student)} 已一次加入 ${selectedCourses.length} 科（${selectedCourses.map((row) => row.course.courseName).join('、')}），各科已同步老師名單與計薪起算日${data.paymentDate ? `；${data.paymentDate} 已記總收款 ${formatMoney(plan.money.due)}` : ''}。`;
   el('enrollmentSourceBill').replaceChildren();
   elements.quickEnrollmentForm.reset();
   renderAll();
   elements.quickEnrollmentSummary.innerHTML = `<div class="notice-line success">${escapeHtml(successText)}</div>`;
-  try {
-    await saveCloudRecordsBatch(recordsByKind);
-  } catch (error) {
-    setCloudStatus(`入班資料雲端寫入失敗：${error.code || error.message}`);
-  }
 });
 
 elements.cleanMovementForm?.addEventListener('submit', async (event) => {
@@ -7313,20 +7610,14 @@ elements.batchPaymentForm.addEventListener('submit', async (event) => {
   }
 });
 
-[
-  elements.withdrawalRefundForm,
-  elements.refundReceivable
-].forEach((element) => {
-  element.addEventListener('input', renderRefundPreview);
-  element.addEventListener('change', renderRefundPreview);
-});
-
 elements.withdrawalStudentSearch?.addEventListener('input', () => syncWithdrawalFormOptions());
 elements.withdrawalStudent?.addEventListener('change', () => syncWithdrawalFormOptions());
 
+elements.withdrawalRefundForm.addEventListener('input',renderRefundPreview);
+elements.withdrawalRefundForm.addEventListener('change',renderRefundPreview);
 elements.withdrawalRefundForm.addEventListener('submit', async (event) => {
   event.preventDefault();
-  const plan = refundPlan();
+  const plan = structuredClone(refundPlan());
   if (!plan?.canSubmit) {
     renderRefundPreview();
     return;
@@ -7364,13 +7655,13 @@ elements.withdrawalRefundForm.addEventListener('submit', async (event) => {
       return row;
     });
   const refund = plan.refundAmount > 0 ? {
-    id: nowId('refund'),
+    id: withdrawalId+'_refund',
     withdrawalId,
     receivableId: plan.receivable.id,
     studentId: plan.receivable.studentId,
     studentName: plan.receivable.studentName,
     courseName: plan.receivable.courseName,
-    date: plan.date,
+    date: plan.remittedDate || plan.date,
     amount: -Math.abs(plan.refundAmount),
     method: plan.method,
     assetAccountId: plan.method === '現金退費'
@@ -7387,7 +7678,7 @@ elements.withdrawalRefundForm.addEventListener('submit', async (event) => {
     createdAt: now,
     updatedAt: now
   } : null;
-  if (refund) state.paymentLedger.push(refund);
+  const refundCase = refund ? {id:withdrawalId,studentId:refund.studentId,studentName:refund.studentName,receivableId:refund.receivableId,courseName:refund.courseName,amount:plan.refundAmount,receivedDate:plan.receivedDate,effectiveDate:plan.date,reference:plan.reference,stage:plan.accepted?'accepted':'posted',remittedDate:plan.accepted?'':plan.remittedDate,postedDate:plan.accepted?'':todayIso(),payment:refund} : null;
 
   const affectedReceivables = [plan.receivable, ...repricedReceivables];
   const receivablesById = new Map(affectedReceivables.map((row) => [row.id, row]));
@@ -7431,9 +7722,13 @@ elements.withdrawalRefundForm.addEventListener('submit', async (event) => {
       }
     ];
   });
-  state.paymentLedger.push(...reallocationPayments);
-  recomputeReceivable(plan.receivable);
-  repricedReceivables.forEach(recomputeReceivable);
+  const payments=[...reallocationPayments];
+  if (refund && !plan.accepted) payments.push(refund);
+  for (const r of affectedReceivables) {
+    r.paidAmount=postedPaymentAmountForReceivable(r.id)+payments.filter(p=>p.receivableId===r.id).reduce((sum,p)=>sum+p.amount,0);
+    r.balance=Math.max(0,r.amount-r.paidAmount);
+    r.status=r.balance===0?'paid':r.paidAmount?'partial':'open';
+  }
   if (plan.targetEnrollment) {
     plan.targetEnrollment.status = 'withdrawn';
     plan.targetEnrollment.endDate = plan.date;
@@ -7453,19 +7748,20 @@ elements.withdrawalRefundForm.addEventListener('submit', async (event) => {
     courseName: plan.receivable.courseName,
     month: plan.date.slice(0, 7),
     date: plan.date,
-    sessionNo: String(plan.withdrawSessionNo || ''),
+    // Tuition uses a term-wide ordinal. Payroll resolves the date within its month.
+    sessionNo: '',
     studentName: plan.receivable.studentName,
     studentId: plan.receivable.studentId,
     action: '退出',
-    note: `${plan.refundAmount > 0 ? `退費 ${formatMoney(plan.refundAmount)}` : '無退費'}；已上 ${formatMoney(plan.sessionsTaken)} 堂；保留收入 ${formatMoney(plan.retainedCourseRevenue)}；剩餘 ${formatMoney(plan.remainingReceivables.length)} 科重算 ${formatMoney(plan.remainingTuition)}`
+    note: `${plan.refundAmount > 0 ? `${plan.accepted?'待退款':'已退費'} ${formatMoney(plan.refundAmount)}` : '無退費'}；已上 ${formatMoney(plan.sessionsTaken)} 堂；保留收入 ${formatMoney(plan.retainedCourseRevenue)}；剩餘 ${formatMoney(plan.remainingReceivables.length)} 科重算 ${formatMoney(plan.remainingTuition)}`
   };
-  state.membershipEvents.push(membershipEvent);
+
   const audit = {
     id: nowId('audit'),
     entityType: 'withdrawalRefund',
     entityId: withdrawalId,
     action: 'create',
-    summary: `${plan.receivable.studentName} 退 ${plan.receivable.courseName}，${plan.refundAmount > 0 ? `退費 ${formatMoney(plan.refundAmount)}` : '無退費'}，老師名單保留歷史列`,
+    summary: `${plan.receivable.studentName} 退 ${plan.receivable.courseName}，${plan.refundAmount > 0 ? `${plan.accepted?'待退款':'已退費'} ${formatMoney(plan.refundAmount)}` : '無退費'}，老師名單保留歷史列`,
     studentId: plan.receivable.studentId,
     detail: {
       date: plan.date,
@@ -7480,22 +7776,20 @@ elements.withdrawalRefundForm.addEventListener('submit', async (event) => {
     createdAt: now,
     user: auditUser()
   };
-  state.auditLogs.push(audit);
-  elements.withdrawalRefundForm.reset();
-  renderAll();
-  try {
-    await saveCloudRecordsBatch({
-      paymentLedger: [refund, ...reallocationPayments].filter(Boolean),
-      receivables: [plan.receivable, ...repricedReceivables],
-      membershipEvents: [membershipEvent],
-      manualCourseEnrollments: plan.targetEnrollment ? [plan.targetEnrollment] : [],
-      auditLogs: [audit]
-    });
-  } catch (error) {
-    setCloudStatus(`雲端寫入失敗：${error.code || error.message}`);
-  } finally {
-    renderRefundPreview();
+  const changedEnrollments = plan.targetEnrollment ? [plan.targetEnrollment] : [];
+  for (const row of repricedReceivables) {
+    const enrollment = state.manualCourseEnrollments.find(item => item.id === row.enrollmentId);
+    if (enrollment) changedEnrollments.push({...enrollment, tuitionAmount:row.amount, updatedAt:now});
   }
+  const batch = {paymentLedger:payments, receivables:affectedReceivables, membershipEvents:[membershipEvent],
+    manualCourseEnrollments:changedEnrollments, auditLogs:[audit], refundCases:refundCase ? [refundCase] : []};
+  try {
+    await commitStudentBatch(plan.receivable.studentId,batch);
+    for (const [kind,rows] of Object.entries(batch)) mergeByIdIntoState(kind,rows);
+    elements.withdrawalRefundForm.reset();renderAll();renderRefundPreview();
+    if (refundCase) {document.querySelector('#refundCase').value=refundCase.id;renderRefundTracking();
+      elements.refundPreview.textContent=plan.accepted?'已受理退科。請在下方退款追蹤登記匯款與入帳。':'退科與退款已入帳。';}
+  } catch(error) {renderRefundPreview();elements.refundPreview.textContent='退班未確認：'+error.message;}
 });
 
 elements.paymentLedgerForm.addEventListener('submit', async (event) => {
@@ -7592,7 +7886,7 @@ elements.paymentLedgerRows.addEventListener('click', async (event) => {
   const voidButton = event.target.closest('[data-void-payment]');
   if (!voidButton) return;
   const payment = (state.paymentLedger || []).find((row) => row.id === voidButton.dataset.voidPayment);
-  if (!payment || payment.status !== 'posted' || payment.reversalOf || payment.voidedAt) return;
+  if (!payment || payment.status !== 'posted' || payment.reversalOf || payment.voidedAt || refundControlledPayment(payment)) return;
   const receivable = receivableById(payment.receivableId);
   const paymentBefore = { ...payment };
   const receivableBefore = receivable ? { ...receivable } : null;
@@ -7606,7 +7900,7 @@ elements.paymentLedgerRows.addEventListener('click', async (event) => {
     studentName: payment.studentName,
     courseName: payment.courseName,
     date: todayIso(),
-    amount: -Math.abs(parseNumber(payment.amount)),
+    amount: -parseNumber(payment.amount),
     method: payment.method,
     assetAccountId: payment.assetAccountId,
     incomeAccountId: payment.incomeAccountId || 'income_tuition',
@@ -8159,6 +8453,8 @@ document.querySelector('#clearAll').addEventListener('click', () => {
     return;
   }
 
+  state.termPrices.splice(0);
+  state.refundCases.splice(0);
   state.tuitionPayments.splice(0);
   state.membershipEvents.splice(0);
   state.classTransfers.splice(0);
@@ -8327,6 +8623,20 @@ function startSheetEnrollment(person,bill,period) {
     });
     elements.quickEnrollmentPricingMode.value='manual';
     renderQuickEnrollmentPreview();
+    if ((bill.priorBase || bill.credit) && student) {
+      elements.quickEnrollmentPricingMode.value='general_current';
+      try {
+        const plan=enrollmentPricing(quickEnrollmentCourseRowsFromForm());
+        const paid=plan.prior.reduce((sum,row)=>sum+row.paidAmount,0);
+        if (plan.prior.length && paid===bill.credit && plan.money.due===bill.total) {
+          renderQuickEnrollmentPreview();
+          message(box,'已核對原款與本期補繳金額，請確認逐科分攤、第一堂及實收日期。');
+          return;
+        }
+      } catch { /* Retain the bill as a manual reconciliation draft. */ }
+      elements.quickEnrollmentPricingMode.value='manual';
+      renderQuickEnrollmentPreview();
+    }
     message(box,bill.priorBase || bill.credit ? '有前期抵扣。請核對新科收入分攤，本次補繳金額已保留在備註。' : '已依各科小計比例試分攤，請核對各科收入與第一堂日期。');
   }));
 }

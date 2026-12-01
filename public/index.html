@@ -426,8 +426,18 @@
             </div>
             <button class="ghost" id="movementBackToStudent" type="button">返回學生帳務</button>
           </div>
-          <details class="workflow-card" open>
-            <summary>新生／加科入班（一次完成名單、收款與計薪生效日）</summary>
+          <details class="workflow-card">
+            <summary>學年度套餐定價（學測／分科）</summary>
+            <form id="termPriceForm" class="form-grid compact-form workflow-form">
+              <label>學期<select id="priceTerm" required></select></label>
+              <label>方案名稱<input name="label" required placeholder="例如：學測物化合報"></label>
+              <label>套餐總價<input name="total" type="number" min="1" step="1" required></label>
+              <label>適用課程（可複選）</label><div id="priceCourses" class="wide check-grid"></div>
+              <button class="primary" type="submit">儲存套餐定價</button>
+              <div id="priceResult" class="wide" role="status"></div><div id="priceList" class="wide"></div>
+            </form>
+          </details>
+          <details class="workflow-card" open><summary>新生／加科入班（一次完成名單、收款與計薪生效日）</summary>
             <form class="form-grid compact-form workflow-form" id="quickEnrollmentForm">
               <label>
                 <span>先搜尋姓名／學校</span>
@@ -487,7 +497,7 @@
                 <span>備註</span>
                 <input name="note" autocomplete="off" placeholder="例：新生、與另一科合報">
               </label>
-              <div class="wide" id="quickEnrollmentSummary"></div>
+              <div class="wide" id="packageImpact" aria-live="polite"></div><div class="wide" id="quickEnrollmentSummary"></div>
               <div class="actions wide">
                 <button class="primary" type="submit">一次確認全部科目並同步老師名單</button>
               </div>
@@ -552,6 +562,10 @@
                 <span>退班後剩餘科目學費</span>
                 <input name="remainingTuitionAmount" inputmode="numeric" placeholder="一般合報自動重算">
               </label>
+              <label>受理日<input name="receivedDate" type="date" required></label>
+              <label>退款進度<select name="refundStage"><option value="accepted">已受理，待匯款</option><option value="posted">已匯款，本次入帳</option></select></label>
+              <label>實際退款日<input name="remittedDate" type="date"></label>
+              <label>高中退費表參照<input name="reference" placeholder="例如：分頁與列號"></label>
               <label>
                 <span>實際退費金額</span>
                 <input name="refundAmount" inputmode="numeric" placeholder="空白採系統試算，可填 0">
@@ -573,6 +587,25 @@
               <div class="actions wide">
                 <button class="danger" type="submit">確認退班、退費並同步老師名單</button>
               </div>
+            </form>
+          </details>
+          <details class="workflow-card" open>
+            <summary>退款追蹤：受理、匯款與入帳</summary>
+            <details><summary>登記溢繳退款（保留學生名單）</summary>
+              <form id="excessForm" class="form-grid compact-form">
+                <label>學生姓名<input name="name" required></label>
+                <label>受理日<input type="date" name="received" required></label>
+                <label>原多匯日期<input type="date" name="depositDate" required></label>
+                <label>多匯金額<input name="amount" type="number" min="1" required></label>
+                <label>原款來源<select name="source"><option value="bank">銀行已收、App 尚未記的額外匯款</option><option value="ledger">App 應收已有溢收</option></select></label>
+                <label>退費表列號或交易參照<input name="reference" required></label>
+                <button type="submit">確認受理溢繳退款</button><div id="excessResult" role="status"></div>
+              </form></details>
+            <form id="refundTracking" class="form-grid compact-form workflow-form">
+              <label class="wide">退款案件<select id="refundCase"></select></label>
+              <label>實際退款日<input name="date" type="date"></label>
+              <div class="actions wide"><button type="button" id="refundRemit">記錄老闆已退款</button><button type="button" id="refundPost">確認退款入帳</button></div>
+              <div id="refundStatus" class="wide" role="status"></div>
             </form>
           </details>
           <h3 class="workflow-subheading">只記名單異動（沒有收款或退費時使用）</h3>
@@ -1999,6 +2032,6 @@
       </tr>
     </template>
 
-    <script type="module" src="./js/app.mjs?v=20261201_enrollment_reallocation"></script>
+    <script type="module" src="./js/app.mjs?v=20261202_package_refunds"></script>
   </body>
 </html>

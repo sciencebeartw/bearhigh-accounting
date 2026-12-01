@@ -53,7 +53,7 @@ export function withdrawalPerSessionAmount(input = {}) {
 export function buildReceivableReallocation(rows = [], refundTargetId = '', refundAmount = 0) {
   const normalized = rows.filter((row) => row?.id).map((row) => {
     const paidBefore = Math.max(0, money(row.paidAmount));
-    const paidAfterRefund = Math.max(0, paidBefore - (row.id === refundTargetId ? Math.max(0, money(refundAmount)) : 0));
+    const paidAfterRefund = paidBefore - (row.id === refundTargetId ? Math.max(0, money(refundAmount)) : 0);
     const desiredPaid = Math.max(0, money(row.amount));
     return { id: row.id, paidAfterRefund, desiredPaid };
   });

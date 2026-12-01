@@ -65,7 +65,8 @@ export function validateSessionDatePlan(sessions, expectedSessionCount = 0) {
 
 function resolveSessionNo(event, sessions, defaultSessions) {
   const explicitSessionNo = parseInteger(event.sessionNo);
-  if (explicitSessionNo > 0) {
+  // Older withdrawal records kept the semester ordinal. Resolve their payroll month by date.
+  if (explicitSessionNo > 0 && !(event.source === 'withdrawalRefund' && normalizeIsoDate(event.date))) {
     return {
       sessionNo: Math.min(Math.max(explicitSessionNo, 1), defaultSessions + 1),
       source: 'manual'

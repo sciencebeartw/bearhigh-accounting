@@ -73,3 +73,10 @@ test('package repricing creates balanced internal transfers after the external r
   ]);
   assert.equal(transfers.reduce((sum, row) => sum + row.amount, 0), 1000);
 });
+
+test('a refund larger than the withdrawn subject credit first transfers the whole shortfall', () => {
+  assert.deepEqual(buildReceivableReallocation([
+    {id:'drop',paidAmount:3000,amount:1000},
+    {id:'keep',paidAmount:24000,amount:18000}
+  ],'drop',8000), [{fromReceivableId:'keep',toReceivableId:'drop',amount:6000}]);
+});
