@@ -93,6 +93,24 @@
               <span>完成本月老師薪資前置資料</span>
             </button>
           </div>
+          <section class="workflow-card" aria-label="115 學年資料核對">
+            <div class="actions">
+              <button class="ghost" id="reviewCalendar" type="button">帶入本月上課日期</button>
+              <button class="ghost" id="reviewRoster" type="button">核對 115 學年名冊</button>
+              <button class="ghost" id="reviewChanges" type="button">查看最近進退班</button>
+            </div>
+            <div id="reviewResults" aria-live="polite"></div>
+          </section>
+          <details class="workflow-card" id="sheetLookup">
+            <summary>從正式 Sheet 查報名與學費單</summary>
+            <div class="form-grid compact-form">
+              <label>年級<select id="sourceCohort"><option>112高一</option><option>111高二</option><option>110高三</option></select></label>
+              <label>學生姓名<input id="sourceStudent" autocomplete="off"></label>
+              <button class="ghost" id="lookupStudent" type="button">查報名與核對表</button>
+              <a href="https://docs.google.com/spreadsheets/d/1HrLdpUdv_zDtFczsNW-v1N-nXnL1-YgygiXz4siaikA/edit#gid=1636655068" target="_blank" rel="noopener">開啟正式 Sheet 與學費定價表</a>
+              <div class="wide" id="sourceResult" aria-live="polite"></div>
+            </div>
+          </details>
           <div class="matrix-filter-bar">
             <div class="matrix-filter-title">月結月份</div>
             <div class="filter-grid monthly-filter-grid">
@@ -446,6 +464,7 @@
                   <option value="manual">特殊套餐／逐科人工確認</option>
                 </select>
               </label>
+              <div class="wide" id="enrollmentSourceBill"></div>
               <div class="wide quick-enrollment-picker">
                 <div class="quick-enrollment-picker-heading">
                   <div>
@@ -911,6 +930,8 @@
             <textarea id="payrollSessionDates" rows="4" placeholder="一行一堂：2026-06-01&#10;特殊堂次可記：2026-06-19 | 不收費"></textarea>
           </label>
           <div class="session-tools wide">
+            <button type="button" class="ghost" id="calendarLookup">從高中部行事曆選本月堂次</button>
+            <div id="calendarCandidates" aria-live="polite"></div>
             <div id="payrollSessionSummary" class="muted">選擇老師名單區塊與月份後，可儲存本月堂次日期。</div>
             <div class="session-review-actions">
               <label class="checkbox-line compact-checkbox">
@@ -1978,6 +1999,6 @@
       </tr>
     </template>
 
-    <script type="module" src="./js/app.mjs?v=20260805_payroll_review"></script>
+    <script type="module" src="./js/app.mjs?v=20261201_google_drafts"></script>
   </body>
 </html>

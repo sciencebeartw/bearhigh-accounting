@@ -1,7 +1,9 @@
+import { listBills, findBills, findRoster, monthEvents, rosterTabs, read115Roster, changesSince, billMovementDate, billingCourseName, calendarCourseHint, calendarGrade } from './google-accounting.mjs';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.5/firebase-app.js';
 import {
   getAuth,
   getRedirectResult,
+  reauthenticateWithPopup,
   GoogleAuthProvider,
   onAuthStateChanged,
   signInWithPopup,
@@ -61,6 +63,7 @@ const googleProvider = new GoogleAuthProvider();
 const state = loadState();
 let clearArmedUntil = 0;
 let currentUser = null;
+let reviewLoadedUid = '';
 let selectedStudentId = null;
 let selectedMasterCourseId = '';
 let selectedMasterTeacherId = '';
@@ -848,7 +851,8 @@ function normalizedCourseEntriesForStudent(student) {
 function inferTermLabel(group, fallbackSheet = '') {
   const text = String(group || fallbackSheet || '').trim();
   const yearMatch = text.match(/(\d{3})\s*學年度/);
-  const semester = /下學期|下期/.test(text) ? '下學期' : (/上學期|暑期|上期/.test(text) ? '上學期' : '');
+  const match = text.match(/上學期|上期|暑期|下學期|下期/);
+  const semester = match ? (match[0].startsWith('下') ? '下學期' : '上學期') : '';
   if (yearMatch && semester) return `${yearMatch[1]}學年度${semester}`;
   if (yearMatch) return `${yearMatch[1]}學年度`;
   return text || '未分學期';
@@ -3557,7 +3561,11 @@ function getTeacherRosterBlocks() {
       })
     };
   });
-  return [...importedBlocks, ...manualBlocks];
+  return [...importedBlocks, ...manualBlocks].filter(block => {
+    const period = block.course?.term || block.title || '';
+    const payee = block.payrollPayeeName || block.teacherSheet || '';
+    return !( /115(?:學年度)?[上下]/.test(period) && /國文|蔣明|社會/.test(payee));
+  });
 }
 
 function syncPayrollRosterOptions() {
@@ -5066,7 +5074,10 @@ async function loadCloudImportSnapshot({ afterLoadTab = 'import' } = {}) {
     return;
   }
   state.importSnapshot = snapshot.val();
+  const loadingUid = currentUser.uid;
   await loadCloudManualRecords();
+  if (currentUser?.uid !== loadingUid) return;
+  reviewLoadedUid = loadingUid;
   renderAll();
   if (afterLoadTab) setActiveTab(afterLoadTab);
   setCloudStatus(`已載入 ${batchId}`);
@@ -6446,6 +6457,7 @@ elements.quickEnrollmentForm?.addEventListener('submit', async (event) => {
 
   selectedCleanStudentId = student.id;
   const successText = `${studentName(student)} 已一次加入 ${selectedCourses.length} 科（${selectedCourses.map((row) => row.course.courseName).join('、')}），各科已同步老師名單與計薪起算日${data.paymentDate ? `；${data.paymentDate} 已記總收款 ${formatMoney(validation.totalTuition)}` : ''}。`;
+  el('enrollmentSourceBill').replaceChildren();
   elements.quickEnrollmentForm.reset();
   renderAll();
   elements.quickEnrollmentSummary.innerHTML = `<div class="notice-line success">${escapeHtml(successText)}</div>`;
@@ -7206,7 +7218,14 @@ elements.payrollSettlementArchiveRows.addEventListener('click', (event) => {
   });
 });
 
-elements.batchPaymentStudent.addEventListener('change', renderBatchPaymentChoices);
+elements.batchPaymentStudent.addEventListener('change', () => {
+  if (sheetPaymentDraft) {
+    const form = elements.batchPaymentForm;
+    for (const field of ['paidAmount','packageDiscount','voucherAmount','installmentNote']) form.elements[field].value = '';
+    sheetPaymentDraft = null;
+  }
+  renderBatchPaymentChoices();
+});
 elements.batchPaymentReceivables.addEventListener('change', renderBatchPaymentPreview);
 elements.batchPaymentForm.addEventListener('input', renderBatchPaymentPreview);
 elements.batchPaymentForm.addEventListener('change', renderBatchPaymentPreview);
@@ -7214,6 +7233,10 @@ elements.batchPaymentForm.addEventListener('submit', async (event) => {
   event.preventDefault();
   const plan = batchPaymentPlan();
   if (!plan.rows.length || plan.paidAmount <= 0) return;
+  if (sheetPaymentDraft && (sheetPaymentDraft.studentId !== elements.batchPaymentStudent.value || plan.unappliedAmount || plan.paidAmount > sheetPaymentDraft.outstanding)) {
+    elements.batchPaymentPreview.textContent = '核對表與所選學生或未收餘額不符，請重新核對金額及科目。';
+    return;
+  }
   const changedReceivables = [];
   const payments = [];
   for (const row of plan.rows) {
@@ -7247,6 +7270,7 @@ elements.batchPaymentForm.addEventListener('submit', async (event) => {
         method: plan.method,
         assetAccountId: plan.assetAccountId,
         incomeAccountId: receivable.incomeAccountId || 'income_tuition',
+        ...(sheetPaymentDraft ? { sourceBill: sheetPaymentDraft.source } : {}),
         note: [
           '學生多科收款',
           plan.installmentNote,
@@ -7263,6 +7287,7 @@ elements.batchPaymentForm.addEventListener('submit', async (event) => {
     recomputeReceivable(receivable);
     changedReceivables.push({ before, after: receivable });
   }
+  sheetPaymentDraft = null;
   elements.batchPaymentForm.reset();
   renderAll();
   for (const payment of payments) {
@@ -7273,10 +7298,10 @@ elements.batchPaymentForm.addEventListener('submit', async (event) => {
   }
   renderAll();
   try {
-    await Promise.all([
-      ...payments.map((payment) => savePaymentRecord(payment)),
-      ...changedReceivables.map((row) => saveReceivable(row.after))
-    ]);
+    await saveCloudRecordsBatch({
+      paymentLedger: payments,
+      receivables: changedReceivables.map((row) => row.after)
+    });
   } catch (error) {
     setCloudStatus(`雲端寫入失敗：${error.code || error.message}`);
   }
@@ -8153,6 +8178,516 @@ document.querySelector('#clearAll').addEventListener('click', () => {
   renderAll();
 });
 
+// Google access is requested on demand, per source and per signed-in user.
+const el = id => document.getElementById(id);
+const googleSessions = new Map();
+let googleSourceGeneration = 0;
+let sheetPaymentDraft = null;
+async function googleReader(scope) {
+  const user = auth.currentUser;
+  if (!user) throw Error('請先登入帳務 APP。');
+  let entry = googleSessions.get(scope);
+  if (entry?.uid !== user.uid || entry.until <= Date.now()) {
+    const provider = new GoogleAuthProvider();
+    provider.addScope('https://www.googleapis.com/auth/' + scope);
+    provider.setCustomParameters({login_hint:user.email});
+    const result = await reauthenticateWithPopup(user,provider);
+    const token = GoogleAuthProvider.credentialFromResult(result)?.accessToken;
+    if (!token || user.uid !== auth.currentUser?.uid) throw Error('Google 授權未完成。');
+    entry = {uid:user.uid,token,until:Date.now()+45*60*1000};
+    googleSessions.set(scope,entry);
+  }
+  return async url => {
+    if (user.uid !== auth.currentUser?.uid) throw Error('登入狀態已變更。');
+    const res = await fetch(url,{headers:{Authorization:'Bearer '+entry.token},cache:'no-store'});
+    if (!res.ok) {
+      if (res.status===401 || res.status===403) googleSessions.delete(scope);
+      throw Error('Google 讀取失敗（'+res.status+'），請確認帳號權限及對應 API 已啟用。');
+    }
+    return res.json();
+  };
+}
+function action(label, click) {
+  const btn=document.createElement('button');
+  btn.type='button'; btn.className='ghost'; btn.textContent=label;
+  btn.onclick=async()=>{
+    btn.disabled=true;
+    try { await click(); }
+    catch(e) { message(btn.parentElement,e.message); }
+    finally {btn.disabled=false;}
+  };
+  return btn;
+}
+function message(target,text) {
+  if (!target) return;
+  const p=document.createElement('p'); p.textContent=text; target.append(p);
+}
+function clearGoogleSources() {
+  googleSourceGeneration++;
+  el('sourceResult').replaceChildren();
+  el('calendarCandidates').replaceChildren();
+}
+function rosterCandidates(students, person) {
+  const linked = person.id && students.filter(s => String(s.sourceSheetStudentId || '') === person.id);
+  if (linked?.length) return linked;
+  return students.filter(s => normalizedCompareText(studentName(s)) === normalizedCompareText(person.name));
+}
+function rosterIdentityConflict(student, person) {
+  return (student.sourceSheetStudentId && String(student.sourceSheetStudentId) !== person.id)
+    || normalizedCompareText(studentName(student)) !== normalizedCompareText(person.name);
+}
+function appStudentFor(person) {
+  const students = getStudents().filter(s => belongsToTab(s, person.tab));
+  const candidates = rosterCandidates(students, person);
+  if (candidates.length > 1 || candidates.some(s => rosterIdentityConflict(s, person)
+    || (studentSchool(s) && person.school && normalizedCompareText(studentSchool(s)) !== normalizedCompareText(person.school)))) {
+    throw Error('App 學生編號、姓名或學校無法唯一對應，請先核對學生主檔。');
+  }
+  return candidates[0];
+}
+function startSheetEnrollment(person,bill,period) {
+  const student=appStudentFor(person);
+  const form=elements.quickEnrollmentForm;
+  form.reset();
+  el("enrollmentSourceBill").replaceChildren();
+  elements.quickEnrollmentStudentSearch.value=person.name;
+  syncQuickEnrollmentStudentOptions();
+  elements.quickEnrollmentStudent.value=student?.id || '';
+  fillQuickEnrollmentStudent(student?.id || '');
+  const cohorts = Array.from(elements.quickEnrollmentCohort.options, o => o.value);
+  const cohort = student?.sheet || cohorts.find(c => c.normalize('NFKC').includes(person.tab.slice(0,3)+'高')) || person.tab.slice(0,3);
+  elements.quickEnrollmentCohort.value=cohort;
+  if (!elements.quickEnrollmentCohort.value) throw Error('APP 缺少此屆對應的年級。');
+  syncQuickEnrollmentFormOptions(getStudents(),{preserveCourses:false});
+  form.elements.studentName.value=person.name;
+  form.elements.highSchool.value=person.school || studentSchool(student || {});
+  form.elements.paymentDate.value='';
+  form.elements.note.value=bill ? bill.tab+' 第 '+bill.row+' 列，本期應繳 '+bill.total : person.tab+' 報名名冊';
+  setActiveTab('movement-ledger');
+  if (!bill) {
+    const rosterCourses = person.courses.filter(c => c.title.startsWith(period));
+    const cards = Array.from(elements.quickEnrollmentCourses.querySelectorAll('[data-quick-course-id]'));
+    const manual = [];
+    elements.quickEnrollmentPricingMode.value = 'manual';
+    for (const entry of rosterCourses) {
+      const name = entry.title.slice(period.length);
+      const matches = cards.filter(card => matchesBillCourse(manualCoursesById().get(card.dataset.quickCourseId), {name}, '【核對】'+period));
+      if (matches.length !== 1) { manual.push(name); continue; }
+      const card = matches[0];
+      const check = card.querySelector('[name=courseIds]');
+      if (check.disabled) continue;
+      card.querySelector('[data-quick-first-class]').value='';
+      check.checked = true;
+      card.classList.add('is-selected');
+      card.querySelector('[data-quick-tuition]').value = '';
+    }
+    message(el('enrollmentSourceBill'),'名冊 '+period+'｜'+rosterCourses.map(c=>c.title.slice(period.length)).join('、')+'。'+
+      (manual.length ? '需核對班別：'+manual.join('、')+'。' : '')+'尚無帳單金額，請套用適用的合報或輸入實際分攤。');
+    renderQuickEnrollmentPreview();
+    return;
+  }
+  elements.quickEnrollmentPricingMode.value='manual';
+  // A billed increment can differ from the revenue allocated to each course.
+  // Only suggest allocations for a new bill with no historical adjustments.
+  const box=el('enrollmentSourceBill');
+  box.replaceChildren();
+  message(box,'核對表第 '+bill.row+' 列｜'+bill.subjects.map(s=>s.name+' '+s.subtotal).join('、')+'｜合報折扣 '+bill.discount+'｜前期已繳 '+bill.credit+'｜本期應繳 '+bill.total);
+  const selects=bill.subjects.map(subject=>{
+    const label=document.createElement('label');
+    label.textContent=subject.name+' 對應 APP 課程';
+    const select=document.createElement('select');
+    select.add(new Option('請選擇',''));
+    for (const card of elements.quickEnrollmentCourses.querySelectorAll('[data-quick-course-id]')) {
+      if (!card.querySelector('[name=courseIds]').disabled) select.add(new Option(card.querySelector('strong').textContent,card.dataset.quickCourseId));
+    }
+    const exact = Array.from(select.options).filter(o => matchesBillCourse(manualCoursesById().get(o.value), subject, bill.tab));
+    if (exact.length === 1) select.value = exact[0].value;
+    label.append(select);box.append(label);return select;
+  });
+  box.append(action('帶入勾選科目與金額草稿',()=>{
+    if (form.elements.studentName.value!==person.name || form.elements.studentId.value!==(student?.id||'') || form.elements.cohort.value!==cohort) throw Error('選取學生已變更，請重查核對表。');
+    const ids=selects.map(s=>s.value);
+    if (ids.some(v=>!v) || new Set(ids).size!==ids.length) throw Error('請逐科選擇不同的 APP 課程。');
+    const cards=ids.map(id=>elements.quickEnrollmentCourses.querySelector('[data-quick-course-id="'+CSS.escape(id)+'"]'));
+    if (cards.some(c=>!c || c.querySelector('[name=courseIds]').disabled)) throw Error('課程名單已更新，請重新查詢。');
+    const amounts=distributeAmount(bill.total,bill.subjects.map(s=>({weight:s.subtotal})));
+    for (const c of elements.quickEnrollmentCourses.querySelectorAll('[data-quick-course-id]')) {
+      c.querySelector('[name=courseIds]').checked=false;c.classList.remove('is-selected');
+    }
+    cards.forEach((c,i)=>{
+      c.querySelector('[name=courseIds]').checked=true;c.classList.add('is-selected');
+      c.querySelector('[data-quick-tuition]').value=bill.priorBase || bill.credit ? '' : amounts[i].amount;
+      c.querySelector('[data-quick-first-class]').value=billMovementDate(bill.subjects[i],'進');
+    });
+    elements.quickEnrollmentPricingMode.value='manual';
+    renderQuickEnrollmentPreview();
+    message(box,bill.priorBase || bill.credit ? '有前期抵扣。請核對新科收入分攤，本次補繳金額已保留在備註。' : '已依各科小計比例試分攤，請核對各科收入與第一堂日期。');
+  }));
+}
+function matchesBillCourse(course, subject, tab) {
+  const term = tab.match(/【核對】\[(\d{3})-\d-([12])\]/);
+  if (!course || !term) return false;
+  if (/暑期/.test(course.sourceGroup || '')) return false;
+  return course.term === term[1]+'學年度'+(term[2]==='1'?'上':'下')+'學期' &&
+    billingCourseName(subject.name) === billingCourseName(course.courseName);
+}
+function startSheetPayment(person,bill) {
+  const student=appStudentFor(person);
+  if (!student || !Array.from(elements.batchPaymentStudent.options).some(o=>o.value===student.id)) throw Error('該生尚無可對應的 APP 應收。');
+  const form=elements.batchPaymentForm;
+  const source = { tab:bill.tab, row:bill.row, total:bill.total, credit:bill.credit, subjects:bill.subjects.map(s => s.name).join('、') };
+  const recorded = state.paymentLedger.filter(p => p.status === 'posted' && p.studentId === student.id &&
+    p.sourceBill?.tab === source.tab && p.sourceBill?.total === source.total && p.sourceBill?.credit === source.credit &&
+    p.sourceBill?.subjects === source.subjects);
+  const outstanding = Math.max(0,bill.total - recorded.reduce((sum,p) => sum + parseNumber(p.amount),0));
+  if (!outstanding) throw Error('此帳單本期金額為零或已有足額收款，請查看既有流水。');
+  sheetPaymentDraft = {studentId:student.id,bill,source,outstanding};
+  form.reset();
+  elements.batchPaymentStudent.value=student.id;
+  renderBatchPaymentChoices();
+  const matching = new Set();
+  const receivables = receivablesForBatchStudent();
+  const courses = manualCoursesById();
+  for (const subject of bill.subjects) {
+    const found = receivables.filter(r => {
+      const c = courses.get(r.courseId);
+      return r.balance > 0 && matchesBillCourse(c, subject, bill.tab);
+    });
+    if (found.length === 1) matching.add(found[0].id);
+  }
+  for (const c of elements.batchPaymentReceivables.querySelectorAll('input')) c.checked=matching.size === bill.subjects.length && matching.has(c.value);
+
+  if (matching.size === bill.subjects.length && !bill.priorBase && !bill.credit) {
+    const rows = selectedBatchReceivables();
+    const rawTotal = rows.reduce((sum,r) => sum+Math.max(parseNumber(r.amount),parseNumber(r.originalAmount)),0);
+    if (rawTotal === bill.total+bill.discount+bill.other && !rows.some(r => postedPaymentAmountForReceivable(r.id)>0)) {
+      form.elements.packageDiscount.value=bill.discount;
+      form.elements.voucherAmount.value=bill.other;
+    }
+  }
+  form.elements.date.value=todayIso();
+  form.elements.paidAmount.value=outstanding;
+  form.elements.installmentNote.value=bill.tab+' 第 '+bill.row+' 列｜合報折扣 '+bill.discount+'、前期扣抵 '+bill.credit+'、其他折扣 '+bill.other;
+  renderBatchPaymentPreview();setActiveTab('accounting');
+  form.scrollIntoView({block:'start'});
+}
+const lookup=el('lookupStudent');
+lookup.onclick=async()=>{
+  clearGoogleSources();
+  const generation=googleSourceGeneration;
+  const panel=el('sourceResult');
+  lookup.disabled=true;panel.textContent='查詢中…';
+  try {
+    const tab=el('sourceCohort').value,name=el('sourceStudent').value.trim().replace(/\s*繳了$/,'');
+    const get=await googleReader('spreadsheets.readonly');
+    const [person,tabs]=await Promise.all([findRoster(get,tab,name),listBills(get)]);
+    if (generation!==googleSourceGeneration) return;
+    panel.replaceChildren();message(panel,[person.name,person.school,person.courses.map(c=>c.title+'（'+c.mark+'）').join('、')].filter(Boolean).join('｜'));
+    const period = document.createElement('select');
+    period.setAttribute('aria-label','報名學期');
+    const periods = new Set(person.courses.map(c => c.title.match(/^\[[^\]]+\]/)?.[0]).filter(Boolean));
+    for (const p of periods) period.add(new Option(p,p));
+    if (periods.size) panel.append(period,action('帶入學生進班表單',()=>startSheetEnrollment(person,null,period.value)));
+    const select=document.createElement('select');select.setAttribute('aria-label','學費核對表');
+    const grade=tab.slice(-1);
+    const relevant=tabs.filter(t=>!/^【核對】\[\d{3}-\d-\d\]/.test(t) || t.includes('-'+({一:1,二:2,三:3})[grade]+'-'));
+    if (!relevant.length) {message(panel,'此年級目前沒有【核對】學費單，可先使用名冊資料。');return;}
+    relevant.forEach(t=>select.add(new Option(t,t)));panel.append(select);
+    const output=document.createElement('div');select.onchange=()=>output.replaceChildren();
+    panel.append(action('讀取所選學費單',async()=>{
+      const title=select.value;output.replaceChildren();
+      const bills=await findBills(get,title,person);
+      if (select.value!==title || generation!==googleSourceGeneration) return;
+      if (!bills.length) message(output,'該張核對表查無對應學生與學校。');
+      for (const b of bills) {
+        const card=document.createElement('section');
+        message(card,'第 '+b.row+' 列｜'+b.grade+' '+b.school+'｜'+b.subjects.map(s=>s.name+' '+s.subtotal).join('、'));
+        message(card,'合報 '+b.combo+'，折扣 '+b.discount+'，前期原價 '+b.priorBase+'，已繳扣抵 '+b.credit+'，其他折扣 '+b.other+'，本期應繳 '+b.total);
+        card.append(action('帶入入班草稿',()=>startSheetEnrollment(person,b)),action('帶入收款草稿',()=>startSheetPayment(person,b)));output.append(card);
+      }
+    }),output);
+  } catch(e) {if (generation===googleSourceGeneration) panel.textContent=e.message;}
+  finally {lookup.disabled=false;}
+};
+for (const id of ['sourceCohort','sourceStudent']) el(id).addEventListener('input',clearGoogleSources);
+el('calendarLookup').onclick=async e=>{
+  const button=e.currentTarget, panel=el('calendarCandidates'), key=selectedPayrollSessionPlanKey(),month=elements.payrollCalcMonth.value;
+  if (!key) {panel.textContent='請先選擇月份及老師名單區塊。';return;}
+  button.disabled=true;panel.textContent='讀取本月行事曆…';
+  try {
+    const events=await monthEvents(await googleReader('calendar.events.readonly'),month);
+    if (key!==selectedPayrollSessionPlanKey() || !auth.currentUser) {panel.replaceChildren();return;}
+    panel.replaceChildren();
+    const filter=document.createElement('input');filter.placeholder='依班別或科目篩選';filter.setAttribute('aria-label','篩選行事曆堂次');panel.append(filter);
+    const choices=events.map(event=>{
+      const label=document.createElement('label'), check=document.createElement('input');
+      check.type='checkbox';label.append(check, event.date+' '+event.title);panel.append(label);
+      return {check,label,...event};
+    });
+    filter.oninput=()=>choices.forEach(c=>c.label.hidden=!c.title.includes(filter.value.trim()));
+    panel.append(action('將勾選日期加入堂次草稿',()=>{
+      if (key!==selectedPayrollSessionPlanKey()) throw Error('班別或月份已變更，請重新讀取行事曆。');
+      const dates=choices.filter(c=>c.check.checked).map(c=>c.date);
+      if (!dates.length || new Set(dates).size!==dates.length) throw Error('請勾選本班的上課事件，同日多堂請人工核對。');
+      addCalendarDraft(dates,panel);
+    }));
+  } catch(err) {panel.textContent=err.message;} finally {button.disabled=false;}
+};
+function addCalendarDraft(dates,panel) {
+      const rows=currentPayrollSessionRows();
+      if (validateSessionDatePlan(rows).length || elements.payrollSessionDates.value.trim() && !rows.length) throw Error('請先核對現有日期草稿。');
+      const merged=[...rows,...dates.filter(d=>!rows.some(r=>r.date===d)).map(date=>({date}))].sort((a,b)=>a.date.localeCompare(b.date));
+      if (merged.length===rows.length) {message(panel,'勾選日期都已在草稿內。');return;}
+      const ordered = merged.map((r,i)=>({...r,sessionNo:i+1}));
+      payrollSessionVerificationDraft = Object.fromEntries(ordered.filter(r => r.verifiedHeadcount != null || r.verificationNote).map(r => [
+        payrollSessionDraftKey(r),{verifiedHeadcount:r.verifiedHeadcount ?? '',verificationNote:r.verificationNote || ''}
+      ]));
+      elements.payrollSessionDates.value=sessionDatesToText(ordered);
+      elements.payrollCalcSessions.value=merged.length;
+      elements.payrollCalendarChecked.checked=false;
+      elements.payrollSessionDates.dispatchEvent(new Event('input'));panel.replaceChildren();
+}
+
+// These reviews compare the signed-in App view with on-demand Google reads.
+let reviewEpoch = 0;
+const reviewBox = el('reviewResults');
+const isActiveMark = mark => mark === '1' || mark === 'v';
+const belongsToTab = (student,tab) => {
+  const cohort = String(student.sheet || '').normalize('NFKC');
+  return cohort === tab.slice(0,3) || cohort.includes(tab.slice(0,3)+'高');
+};
+function reviewList(parent, title) {
+  const details=document.createElement('details'), summary=document.createElement('summary');
+  summary.textContent=title; details.append(summary); parent.append(details); return details;
+}
+function startReview(id, run) {
+  const button=el(id);
+  button.onclick=async()=>{
+    const epoch=++reviewEpoch, uid=auth.currentUser?.uid;
+    const active=()=>epoch===reviewEpoch && !!uid && auth.currentUser?.uid===uid;
+    reviewBox.textContent='讀取中…'; button.disabled=true;
+    try {
+      if (!uid || reviewLoadedUid!==uid) throw Error('請先登入並完成雲端帳務載入。');
+      await run(active);
+    } catch(err) { if (epoch===reviewEpoch) reviewBox.textContent=err.message; }
+    finally {button.disabled=false;}
+  };
+}
+async function readGrades() {
+  const get=await googleReader('spreadsheets.readonly');
+  return Promise.all(rosterTabs.map(tab=>read115Roster(get,tab)));
+}
+function reconcileGrade(grade) {
+  const notes=[];
+  const appStudents=getStudents().filter(s=>belongsToTab(s,grade.tab));
+  const counts=new Map();
+  for (const p of grade.people) counts.set(p.name,(counts.get(p.name)||0)+1);
+  const matched=new Set();
+  const courses=state.manualCourses.filter(c=>!c.archived && belongsToTab({sheet:c.cohort},grade.tab) && /^115學年度[上下]學期$/.test(c.term));
+  const enrollmentMap=manualEnrollmentsByStudent();
+  const gradeReceipts=new Map();
+  for(const row of state.receivables){
+    if(row.status==='void') continue;
+    const key=row.studentId+'|'+row.courseId;
+    gradeReceipts.set(key,[...(gradeReceipts.get(key)||[]),row]);
+  }
+  const courseMap=new Map(grade.columns.map(t=>[t,courses.filter(c=>matchesBillCourse(c,{name:t.replace(/^\[[^\]]+\]/,'')},'【核對】'+t))]));
+  for(const p of grade.people){
+    const label=grade.tab+' 第 '+p.row+' 列 '+p.name;
+    const candidates=rosterCandidates(appStudents,p);
+    if(candidates.length!==1 || (counts.get(p.name)!==1 && !candidates[0].sourceSheetStudentId)) {
+      notes.push(label+'｜'+(!candidates.length?'App 查無同名學生':'同名，請核對身分')); continue;
+    }
+    const student=candidates[0];
+    if(rosterIdentityConflict(student,p)){notes.push(label+'｜學生編號與姓名對應衝突');continue;}
+    matched.add(student.id);
+    const school=studentSchool(student);
+    if (p.school && normalizedCompareText(school)!==normalizedCompareText(p.school)){
+      notes.push(label+'｜學校：Sheet '+p.school+'／App '+(school||'空白')); continue;
+    }
+    const enrolled=new Set((enrollmentMap.get(student.id)||[]).filter(e=>!['archived','withdrawn'].includes(e.status)).map(e=>e.courseId));
+    const marks=new Map(p.courses.map(c=>[c.title,c.mark]));
+    const mapped=new Set();
+    for(const [title,options] of courseMap){
+      const mark=marks.get(title)||'';
+      if(options.length!==1){
+        if(mark) notes.push(label+'｜'+title+'：Sheet '+mark+'，App '+(options.length?'課程對應不唯一':'無對應課程'));
+        continue;
+      }
+      const course=options[0];mapped.add(course.id);
+      const has=enrolled.has(course.id);
+      const receipts=gradeReceipts.get(student.id+'|'+course.id)||[];
+      const paid=receipts.some(r=>r.paidAmount>0 && r.balance===0);
+      if(mark && !isActiveMark(mark)) notes.push(label+'｜'+title+'：Sheet 標記「'+mark+'」待核，App '+(has?'在班':'無在班紀錄'));
+      else if(has!==isActiveMark(mark)) notes.push(label+'｜'+title+'：Sheet '+(mark||'空白')+'／App '+(has?'在班':(paid?'已收款，首堂待登記':'無在班紀錄')));
+      if(mark==='1' && !paid) notes.push(label+'｜'+title+'：Sheet 已繳，App 查無付清應收');
+      if(mark!=='1' && paid) notes.push(label+'｜'+title+'：App 已付清，Sheet '+(mark||'空白'));
+    }
+    for(const c of courses) if(enrolled.has(c.id) && !mapped.has(c.id)) notes.push(label+'｜App 在班 '+c.term+c.courseName+'，Sheet 課程無唯一對應');
+  }
+  for(const s of appStudents) if(!matched.has(s.id) && !counts.has(studentName(s))) notes.push(grade.tab+' '+studentName(s)+'｜僅在 App，請核對歷史身分');
+  return notes;
+}
+function showImportedIssues() {
+  const box=reviewList(reviewBox,'12/1 匯入時的待核清單');
+  const grade=document.createElement('select'),kind=document.createElement('select');
+  grade.setAttribute('aria-label','待核年級'); kind.setAttribute('aria-label','待核類別');
+  for(const t of [...rosterTabs,'其他']) grade.add(new Option(t,t));
+  for(const t of ['入班生效日','學生','基本資料','選課','名冊差異','收款','退款／折扣','行事曆']) kind.add(new Option(t,t));
+  const out=document.createElement('div');
+  grade.onchange=kind.onchange=()=>out.replaceChildren();
+  box.append(grade,kind,action('讀取待核項目',async()=>{
+    const tab=grade.value, category=kind.value;
+    const snap=await get(accountingRef('importReviews/verified-115-20261201/'+tab+'/'+category));
+    if(!box.isConnected||grade.value!==tab||kind.value!==category)return;
+    const rows=Object.values(snap.val()||{});out.replaceChildren();
+    message(out,rows.length+' 項。這是匯入當時的核對紀錄。');
+    let page=0;
+    const more=action('再顯示 30 筆',()=>draw());
+    function draw(){
+      more.remove();
+      for(const row of rows.slice(page,page+30)){
+        const item=document.createElement('p');
+        item.textContent=[row.name,row.row?'第 '+row.row+' 列':'',row.field,row.reason].filter(Boolean).join('｜');
+        if(row.name && rosterTabs.includes(tab)) item.append(action('查最新報名及學費單',()=>{
+          el('sheetLookup').open=true;el('sourceCohort').value=tab;el('sourceStudent').value=row.name;
+          el('lookupStudent').click();el('sheetLookup').scrollIntoView({block:'start'});
+        }));
+        out.append(item);
+      }
+      page+=30;if(page<rows.length)out.append(more);
+    }
+    draw();
+  }),out);
+}
+startReview('reviewRoster',async active=>{
+  const grades=await readGrades();
+  if(!active())return;
+  reviewBox.replaceChildren();
+  showImportedIssues();
+  for(const grade of grades){
+    const items=reconcileGrade(grade);
+    const group=reviewList(reviewBox,grade.tab+'｜'+grade.people.length+' 位名冊學生，'+items.length+' 項差異或待核');
+    for(const line of items) message(group,line);
+    if(!items.length) message(group,'本次姓名、學校、選課與已繳標記核對相符。');
+  }
+});
+function reviewMovement(change,card){
+  const {person,title,label}=change;
+  const period=title.match(/^\[[^\]]+\]/)?.[0];
+  if(!period)return;
+  const subject=title.slice(period.length);
+  const incoming=label==='可能新進／加科', leaving=label==='可能退科';
+  if(!incoming&&!leaving)return;
+  const openDraft=(bill)=>{
+    if(incoming){
+      const single={...person,courses:[{title,mark:change.to}]};
+      startSheetEnrollment(single,bill,period);
+      return;
+    }
+    const s=appStudentFor(person);
+    if(!s) throw Error('找不到唯一的 App 學生，請先核對名冊。');
+    const rows=withdrawalEligibleReceivables().filter(r=>r.studentId===s.id && matchesBillCourse(manualCoursesById().get(r.courseId),{name:subject},'【核對】'+title));
+    if(rows.length!==1) throw Error('找不到唯一的該科應收，請先核對帳務。');
+    const form=elements.withdrawalRefundForm;
+    form.reset(); elements.withdrawalStudentSearch.value=''; syncWithdrawalFormOptions(s.id);
+    elements.refundReceivable.value=rows[0].id;
+    const billed=bill?.subjects.find(item=>matchesBillCourse(manualCoursesById().get(rows[0].courseId),item,'【核對】'+title));
+    form.elements.date.value=billed ? billMovementDate(billed,'退') : '';
+    if(bill) form.elements.note.value=bill.tab+' 第 '+bill.row+' 列；請核對實退金額';
+    renderRefundPreview();setActiveTab('movement-ledger');form.scrollIntoView({block:'start'});
+  };
+  card.append(action('開啟'+(incoming?'進班':'退班')+'草稿，自填日期',()=>openDraft(null)));
+  card.append(action('查這一期學費單',async()=>{
+    const get=await googleReader('spreadsheets.readonly');
+    const tabs=(await listBills(get)).filter(t=>t.startsWith('【核對】'+period));
+    const result=document.createElement('div');card.append(result);
+    if(!tabs.length) {message(result,'此期沒有學費核對表，請核對原單後填寫。');return;}
+    for(const tab of tabs){
+      const bills=await findBills(get,tab,person);
+      for(const bill of bills){
+        message(result,tab+' 第 '+bill.row+' 列，本期 '+formatMoney(bill.total)+'；'+bill.subjects.map(s=>[s.name,formatMoney(s.subtotal),s.info,s.note].filter(Boolean).join(' ')).join('、'));
+        result.append(action('用這張單開啟草稿',()=>openDraft(bill)));
+      }
+    }
+    if(!result.childNodes.length)message(result,'查無姓名及學校吻合的學費單。');
+  }));
+}
+startReview('reviewChanges',async active=>{
+  const grades=await readGrades();
+  if(!active())return;
+  const people=grades.flatMap(g=>g.people);
+  const key='bearhigh.review.115.v1.'+auth.currentUser.uid;
+  const original=localStorage.getItem(key);
+  let baseline=original && JSON.parse(original);
+  if (!baseline) {
+    const snap=await get(accountingRef('reviewBaselines/115-import-20261201'));
+    if(!active())return;
+    const imported=snap.val();
+    if(imported?.at && Array.isArray(imported.people)) baseline={at:imported.at,people:imported.people.map(p=>({...p,courses:p.courses||[]}))};
+  }
+  const changes=changesSince(baseline?.people||people,people);
+  reviewBox.replaceChildren();
+  message(reviewBox,baseline?'自 '+new Date(baseline.at).toLocaleString('zh-TW')+' 起有 '+changes.length+' 項異動。':'此裝置首次核對。可用目前名冊建立比對基準。');
+  showImportedIssues();
+  for(const c of changes){
+    const section=reviewList(reviewBox,[c.person.tab,c.person.name,c.title,c.label].join(' '));
+    if(c.title)message(section,'Sheet 標記：'+(c.from||'空白')+' → '+(c.to||'空白'));
+    reviewMovement(c,section);
+  }
+  reviewBox.append(action(baseline?'確認看過，更新此裝置基準':'建立此裝置比對基準',()=>{
+    if(!active() || localStorage.getItem(key)!==original)throw Error('基準已改變，請重查。');
+    localStorage.setItem(key,JSON.stringify({at:new Date().toISOString(),people}));
+    message(reviewBox,'已保存本次名冊基準。');
+  }));
+});
+
+startReview('reviewCalendar',async active=>{
+  const month=selectedMonthlyWorkflowMonth();
+  if(month<'2026-08' || month>'2027-07')throw Error('請選擇 115 學年的結算月份。');
+  const term=month<'2027-02'?'115學年度上學期':'115學年度下學期';
+  const courses=state.manualCourses.filter(c=>!c.archived && !/暑期/.test(c.sourceGroup||'') && c.term===term && !/國文|社會|蔣明/.test([c.subject,c.courseName,c.teacherName].join(' ')));
+  if(!courses.length)throw Error('該學期查無可核對的課程主檔。');
+  const all=await monthEvents(await googleReader('calendar.events.readonly'),month);
+  const events=all.filter(e=>/數學|物理|化學|生物|地科|英文/.test(e.title));
+  if(!active())return;
+  if(!events.length){reviewBox.textContent='這個月未找到高中部課程事件。';return;}
+  // Only curriculum terms are sent. Free-text notes, names, locations and dates stay in the browser.
+  const titles=events.map(e=>calendarCourseHint(e.title));
+  const unique=[...new Set(titles)];
+  const labels=courses.map(c=>[calendarGrade(c.cohort),calendarCourseHint(c.courseName),calendarCourseHint(c.sourceGroup||'')].filter(Boolean).join(' '));
+  const local=['127.0.0.1','localhost'].includes(location.hostname);
+  const endpoint=local?'/api/calendar-review':'https://asia-east1-sciencebear-admin.cloudfunctions.net/bearhigh-calendar-review';
+  const res=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+await auth.currentUser.getIdToken()},body:JSON.stringify({titles:unique,courses:labels})});
+  if(!res.ok)throw Error('模型服務未完成（'+res.status+'），請確認高中部模型服務已啟用。');
+  const {indices}=await res.json();
+  if(!Array.isArray(indices)||indices.length!==unique.length||indices.some(i=>!Number.isInteger(i)||i < -1||i>=courses.length))throw Error('模型回覆不完整，請重查。');
+  if(!active()||selectedMonthlyWorkflowMonth()!==month)return;
+  reviewBox.replaceChildren();
+  message(reviewBox,month+' 行事曆｜逐班確認後帶入堂次草稿。');
+  const grouped=new Map();
+  events.forEach((e,i)=>{
+    const index=indices[unique.indexOf(titles[i])];
+    const special=/模考|停課|取消|休課|不收費|考試|預計/.test(e.title);
+    const course=special?null:courses[index];
+    const key=course?.id||'';
+    if(!grouped.has(key)) grouped.set(key,{course,events:[]});
+    grouped.get(key).events.push(e);
+  });
+  for(const {course,events:group} of grouped.values()){
+    const section=reviewList(reviewBox,(course?manualCourseLabel(course):'需人工確認')+'｜'+group.length+' 筆');
+    for(const e of group)message(section,e.date+' '+e.title);
+    if(course)section.append(action('帶入這班的堂次草稿',()=>{
+      if(!active()||selectedMonthlyWorkflowMonth()!==month)throw Error('月份已改變，請重查。');
+      const dates=group.map(e=>e.date);
+      if(new Set(dates).size!==dates.length)throw Error('同班同日多筆事件，請在堂次工具核對。');
+      syncPayrollMonthFields(month);setActiveTab('payroll');
+      openPayrollRosterBlock('manualCourse::'+course.id);
+      addCalendarDraft(dates,el('calendarCandidates'));
+    }));
+  }
+});
+
 function startGoogleSignIn() {
   setCloudStatus('前往 Google 登入');
   elements.loginGateStatus.textContent = '前往 Google 登入';
@@ -8184,6 +8719,10 @@ getRedirectResult(auth).catch((error) => {
 });
 
 onAuthStateChanged(auth, (user) => {
+  reviewLoadedUid = '';
+  reviewEpoch++;
+  el('reviewResults').replaceChildren();
+  if (currentUser?.uid !== user?.uid) { sheetPaymentDraft = null; googleSessions.clear(); clearGoogleSources(); el("enrollmentSourceBill").replaceChildren(); }
   renderAuth(user);
   if (user) {
     loadCloudImportSnapshot({ afterLoadTab: 'monthly-workflow' }).catch((error) => {

@@ -89,8 +89,13 @@ def canonical_subject(value: Any) -> str:
 def infer_term(group: Any, cohort: Any) -> str:
     text = str(group or cohort or "").strip()
     year = re.search(r"(\d{3})\s*學年度", text)
+    heading = re.split(r"[（(]", text, maxsplit=1)[0]
     semester = ""
-    if re.search(r"下學期|下期", text):
+    if re.search(r"下學期|下期", heading):
+        semester = "下學期"
+    elif re.search(r"上學期|暑期|上期", heading):
+        semester = "上學期"
+    elif re.search(r"下學期|下期", text):
         semester = "下學期"
     elif re.search(r"上學期|暑期|上期", text):
         semester = "上學期"
@@ -158,6 +163,8 @@ def payroll_defaults_for_teacher(teacher_name: str) -> dict[str, Any]:
 
 
 def fee_course_score(fee: dict[str, Any], course: dict[str, Any]) -> tuple[int, int] | None:
+    if fee.get("group") and fee["group"] != course["normalizedGroup"]:
+        return None
     distance = column_index(fee.get("column")) - course["columnIndex"]
     if distance < 0 or distance > 12:
         return None
@@ -171,6 +178,8 @@ def fee_course_score(fee: dict[str, Any], course: dict[str, Any]) -> tuple[int, 
 
 
 def payment_date_for_fee(fee: dict[str, Any], entries: list[dict[str, Any]]) -> str:
+    if fee.get("group"):
+        entries = [entry for entry in entries if entry.get("group") == fee["group"]]
     fee_column = column_index(fee.get("column"))
     totals = sorted(
         (entry for entry in entries if entry.get("kind") == "tuition" and TOTAL_TUITION_RE.search(str(entry.get("header") or ""))),
@@ -474,7 +483,9 @@ def build_update(
                 key=lambda course: fee_column - course["columnIndex"],
                 default=None,
             )
-            term = nearest_course["term"] if nearest_course else infer_term("", student.get("sheet"))
+            term = infer_term(fee["group"], student.get("sheet")) if fee.get("group") else (
+                nearest_course["term"] if nearest_course else infer_term("", student.get("sheet"))
+            )
             synthetic_id = stable_id(
                 "course",
                 [student.get("sheet"), term, "Numbers帳務", fee.get("header"), fee.get("column")],

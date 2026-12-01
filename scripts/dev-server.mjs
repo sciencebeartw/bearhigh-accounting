@@ -1,5 +1,7 @@
 import { createServer } from 'node:http';
-import { createReadStream, existsSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, statSync, readFileSync } from 'node:fs';
+import { parseEnv } from 'node:util';
+import {classifyCalendar} from '../functions/calendar.mjs';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -34,7 +36,25 @@ function resolvePath(url) {
   return join(publicRoot, 'index.html');
 }
 
-const server = createServer((req, res) => {
+const server = createServer(async (req, res) => {
+  if (req.url==='/api/calendar-review') {
+    const localHost = ['127.0.0.1:'+port,'localhost:'+port].includes(req.headers.host);
+    if (req.method!=='POST' || !localHost || req.headers.origin!=='http://'+req.headers.host) {
+      res.writeHead(403).end(); return;
+    }
+    try {
+      const {isAccountingAdmin}=await import('../functions/auth.mjs');
+      if (!await isAccountingAdmin(req.headers.authorization)) {res.writeHead(403).end();return;}
+      const parts=[]; let size=0;
+      for await (const part of req) {
+        size+=part.length; if (size>65536) {res.writeHead(413).end();return;} parts.push(part);
+      }
+      const {OPENAI_API_KEY}=parseEnv(readFileSync(join(root,'.env'),'utf8'));
+      const indices=await classifyCalendar(JSON.parse(Buffer.concat(parts).toString()),OPENAI_API_KEY);
+      res.writeHead(200,{'content-type':'application/json','cache-control':'no-store'}).end(JSON.stringify({indices}));
+    } catch {res.writeHead(502).end();}
+    return;
+  }
   const filePath = resolvePath(req.url || '/');
   if (!filePath || !existsSync(filePath)) {
     res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });

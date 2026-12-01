@@ -377,6 +377,8 @@ def extract_workbook(path: Path) -> dict[str, Any]:
         teacher_sheets = []
         for sheet_name, sheet_path in read_sheet_paths(zf):
             values = parse_sheet(zf, sheet_path, shared_strings)
+            if is_student_sheet(values, max((col for _, col in values), default=0)):
+                values = parse_sheet(zf, sheet_path, shared_strings, expand_first_row=True)
             max_row = max((row for row, _ in values), default=0)
             max_col = max((col for _, col in values), default=0)
             if is_student_sheet(values, max_col):

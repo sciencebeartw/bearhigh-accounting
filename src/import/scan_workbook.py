@@ -130,7 +130,7 @@ def cell_value(cell: ET.Element, shared_strings: list[str]) -> Any:
     return number
 
 
-def parse_sheet(zf: zipfile.ZipFile, path: str, shared_strings: list[str]) -> dict[tuple[int, int], Any]:
+def parse_sheet(zf: zipfile.ZipFile, path: str, shared_strings: list[str], *, expand_first_row: bool = False) -> dict[tuple[int, int], Any]:
     root = read_xml(zf, path)
     values: dict[tuple[int, int], Any] = {}
     for cell in root.findall(".//main:c", NS):
@@ -141,6 +141,18 @@ def parse_sheet(zf: zipfile.ZipFile, path: str, shared_strings: list[str]) -> di
         value = cell_value(cell, shared_strings)
         if value not in (None, ""):
             values[(row, col_to_index(col))] = value
+    if expand_first_row:
+        for merge in root.findall(".//main:mergeCell", NS):
+            first, _, last = merge.attrib["ref"].partition(":")
+            if not last:
+                continue
+            start, start_row = split_ref(first)
+            end, end_row = split_ref(last)
+            if start_row == end_row == 1:
+                value = values.get((1, col_to_index(start)))
+                if value is not None:
+                    for col in range(col_to_index(start) + 1, col_to_index(end) + 1):
+                        values.setdefault((1, col), value)
     return values
 
 
