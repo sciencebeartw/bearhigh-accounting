@@ -3,9 +3,25 @@
 const html = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const known = value => value !== '' && value != null && Number.isFinite(Number(value));
 const number = value => Number(value).toLocaleString('zh-TW',{maximumFractionDigits:2});
-const money = value => known(value) ? 'NT$'+number(value) : '';
-const hoursText = value => known(value) ? number(value)+'hr' : '';
+const money = value => known(value) ? '$'+number(value) : '';
+const hoursText = value => known(value) ? Number(value).toFixed(1)+'hr' : '';
 const dateText = value => String(value || '').replace(/^\d{4}-(\d\d)-(\d\d)$/, (_,m,d)=>Number(m)+'/'+Number(d));
+
+// Names and typography used on the original monthly Numbers tabs.
+const originalSlips = {
+  '周逸': {label:'周逸化學', secondaryFont:/^(高二|高三|學測|自然科學班)/, trailingGap:true},
+  '粘立': {label:'粘立物理', trailingGap:true},
+  '黃浩': {label:'黃浩數學', secondaryFont:/^(高二|學測)/},
+  '明軒': {label:'明軒數學'},
+  '小楊': {label:'小楊英文'}
+};
+
+function printTitle(title, teacher) {
+  if (!Object.hasOwn(originalSlips,teacher)) return title;
+  const compact = String(title || '').replace(/[(（](?:進度|複習|化鈞|補[^)）]*)[)）]/g,'').replace(teacher,'').trim();
+  if (['小楊','周逸','粘立'].includes(teacher) && compact.startsWith('學測')) return '高三'+compact;
+  return compact || title;
+}
 
 function priceColumns(row) {
   const rule = row.payrollRule || {};
@@ -52,64 +68,74 @@ function courseOrder(course) {
 }
 
 function payeeTable(settlement, name, total, label) {
+  const original = Object.hasOwn(originalSlips,name) ? originalSlips[name] : {};
   const classes = (settlement.classes || []).filter(c=>c.teacherName === name && c.sessionCount > 0);
   if (!classes.every(course => course.methodKind === 'importedNumbers')) {
     classes.sort((a,b) => courseOrder(a) - courseOrder(b));
   }
   const first = priceColumns(classes[0] || {});
   let previous = first, hours = 0, allHoursKnown = true;
-  const rows = [], notes = [];
+  const rows = [], notes = [], attendance = [];
   classes.forEach((c,index)=>{
     const columns = priceColumns(c);
-    if (index) rows.push('<tr class="gap"><td colspan="7"></td></tr>');
+    if (index) rows.push('<tr class="gap">'+cells(Array(7).fill(''))+'</tr>');
     if (columns.join('|') !== previous.join('|')) rows.push('<tr>'+headers(columns)+'</tr>');
     previous = columns;
     for (const d of c.sessionDetails || []) {
       const values = sessionValues(c,d);
+      const fullTitle = values[1];
+      if (c.methodKind !== 'importedNumbers') values[1] = printTitle(fullTitle,name);
       const review = [];
       if (d.headcountSource === 'system_unverified' || d.isVerified === false) review.push('待核點名');
       if (d.headcountSource === 'attendance_override' || d.isOverride) {
         review.push('點名修正，原推算 '+number(d.calculatedHeadcount)+' 人');
       }
-      const movement = c.movementSummary?.find(m => m.date === d.date && (!m.sessionNo || !d.sessionNo || m.sessionNo === d.sessionNo));
-      const joined = d.joinedNames ?? movement?.joinedNames ?? [];
-      const withdrawn = d.withdrawnNames ?? movement?.withdrawnNames ?? [];
+      const movements = (c.movementSummary || []).filter(m => m.date === d.date && (!m.sessionNo || !d.sessionNo || m.sessionNo === d.sessionNo));
+      const joined = [...new Set([...(d.joinedNames || []),...movements.flatMap(m=>m.joinedNames || [])])];
+      const withdrawn = [...new Set([...(d.withdrawnNames || []),...movements.flatMap(m=>m.withdrawnNames || [])])];
       if (joined.length) review.push('入班　'+joined.join('、'));
       if (withdrawn.length) review.push('退班　'+withdrawn.join('、')+'（本堂起不計）');
-      const count = values.pop();
-      const annotationHtml = review.map(note => '<small>'+html(note)+'</small>').join('');
-      rows.push('<tr>'+cells(values)+'<td>'+html(count)+annotationHtml+'</td></tr>');
+      rows.push('<tr'+(original.secondaryFont?.test(values[1]) ? ' class="alternate-course-font"' : '')+'>'+cells(values)+'</tr>');
       const duration = d.hours ?? c.payrollRule?.hoursPerSession;
       if (known(duration)) hours += Number(duration);
       else allHoursKnown = false;
       const annotation = [d.sessionStatus,d.verificationNote].filter(Boolean).join('、');
-      if (annotation) notes.push([dateText(d.date), c.printCourseName || c.courseName, annotation].join('　'));
+      if (annotation) review.push(annotation);
+      if (review.length || fullTitle !== values[1]) attendance.push('<tr>'+cells([values[0],fullTitle,values[6],review.join('。')])+'</tr>');
     }
     if (!c.sessionDetails?.length) {
       allHoursKnown = false;
       rows.push('<tr>'+cells(['',c.courseName+'（僅存小計）','','','',money(c.total),''])+'</tr>');
     }
     for (const m of c.movementSummary || []) {
+      if (c.sessionDetails?.some(d => d.date === m.date && (!m.sessionNo || !d.sessionNo || m.sessionNo === d.sessionNo))) continue;
       const changes = [m.joinedNames?.length && '加入 '+m.joinedNames.join('、'),m.withdrawnNames?.length && '退出 '+m.withdrawnNames.join('、')].filter(Boolean);
       if (changes.length) notes.push([dateText(m.date),c.printCourseName || c.courseName,...changes].join('　'));
     }
   });
+  if (classes.length && original.trailingGap) rows.push('<tr class="gap">'+cells(Array(7).fill(''))+'</tr>');
   const classTotal = classes.reduce((sum,c)=>sum+Number(c.total || 0),0);
   if (known(total) && classTotal!==total) notes.push('原月結總計與班級小計合計相差 '+money(total-classTotal)+'，此表保留原月結總計。');
   if (!allHoursKnown && classes.length) notes.push('空白時數為原紀錄未提供，合計時數留白。');
   if (classes.some(c=>c.verificationErrors?.length)) notes.push('堂次或點名待覆核。');
   const title = String(settlement.month || '').replace(/^(\d{4})-(\d\d)$/,(_,y,m)=>y+'年'+Number(m)+'月 堂數');
-  const widths = first[0] === '保底鐘點' ? [46,77,35,48,48,48,39] : [54,85,35,57,53,53,61];
+  const widths = first[0] === '保底鐘點'
+    ? [45.75,76.479,35.070,47.998,47.998,47.998,39.212]
+    : [53.809,84.893,35.070,56.998,52.750,52.750,61.486];
   const widthTotal = widths.reduce((sum,width) => sum+width,0);
   const subtotals = classes.map(c => '<tr>'+cells([c.printCourseName || c.courseName,c.sessionCount,money(c.total)])+'</tr>').join('');
   const supplement = '<details class="supplement"><summary>班級小計與簽核欄</summary><table><thead><tr>'+
     cells(['班級','堂數','小計'],'th')+'</tr></thead><tbody>'+subtotals+
     '</tbody></table><p>製表　＿＿＿＿　　覆核　＿＿＿＿　　老師確認　＿＿＿＿</p></details>';
-  return '<section class="payee">'+(label?'<p class="example">'+html(label)+'</p>':'')+
-    '<table><caption>'+html(title)+'</caption><colgroup>'+widths.map(w=>'<col style="width:'+(w/widthTotal*100).toFixed(2)+'%">').join('')+
+  const sheet = '<section class="payee">'+(label?'<p class="example">'+html(label)+'</p>':'')+
+    '<table class="salary" style="width:'+widthTotal.toFixed(3)+'pt"><caption>'+html(title)+'</caption><colgroup>'+widths.map(w=>'<col style="width:'+w+'pt">').join('')+
     '</colgroup><thead><tr>'+headers(first)+'</tr></thead><tbody>'+rows.join('')+
-    '<tr class="total">'+cells([name,'總計',classes.length && allHoursKnown ? hoursText(hours) : '','',previous[1]==='人數津貼'?'總計':'',money(total),''])+
-    '</tr></tbody></table>'+notes.map(t=>'<p class="note">'+html(t)+'</p>').join('')+supplement+'</section>';
+    '<tr class="total">'+cells([original.label || name,'總計',classes.length && allHoursKnown ? hoursText(hours) : '','',previous[1]==='人數津貼'?'總計':'',money(total),''])+
+    '</tr></tbody></table></section>';
+  const audit = '<section class="audit"><h2>'+html(name)+'　點名與異動核對</h2>'+
+    (attendance.length ? '<table><thead><tr>'+cells(['日期','課程','計薪人數','核對與異動'],'th')+'</tr></thead><tbody>'+attendance.join('')+'</tbody></table>' : '')+
+    notes.map(t=>'<p class="note">'+html(t)+'</p>').join('')+supplement+'</section>';
+  return {sheet,audit,hasNotes:Boolean(attendance.length || notes.length)};
 }
 
 export function numbersPayrollHtml(settlement, {teacherName, example=''}={}) {
@@ -117,12 +143,46 @@ export function numbersPayrollHtml(settlement, {teacherName, example=''}={}) {
   for (const t of settlement.teachers || []) totals.set(t.teacherName,(totals.get(t.teacherName) || 0)+Number(t.total || 0));
   const selected = [...totals].filter(([name])=>!teacherName || name===teacherName);
   if (!selected.length) return '';
-  const sheets = selected.map(([name,total])=>payeeTable(settlement,name,total,example)).join('');
+  const reports = selected.map(([name,total])=>payeeTable(settlement,name,total,example));
+  const sheets = reports.map(r=>r.sheet).join('');
+  const audits = reports.map(r=>r.hasNotes ? r.audit : r.audit.replace('class="audit"','class="audit optional"')).join('');
   const missing = (settlement.classes || []).filter(c=>!c.sessionCount && (!teacherName || c.teacherName===teacherName));
   const summary = !teacherName && selected.length>1 ? '<section class="summary"><table><caption>本月付款總表</caption><thead><tr>'+cells(['薪資歸屬老師','應付小計'],'th')+'</tr></thead><tbody>'+
     selected.map(([name,total])=>'<tr>'+cells([name,money(total)])+'</tr>').join('')+'<tr class="total">'+cells(['總計',money(settlement.total)])+'</tr></tbody></table></section>':'';
   return '<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+html([settlement.month,teacherName,'薪資表'].filter(Boolean).join(' '))+'</title><style>'+
-    '@page{size:A4 portrait;margin:16mm}*{box-sizing:border-box}body{max-width:760px;margin:24px auto;padding:0 12px;color:#111;font:16px Arial,"PingFang TC",sans-serif}table{width:100%;border-collapse:separate;border-spacing:0;table-layout:fixed;border-top:.65pt solid #808080;border-left:.65pt solid #808080}caption{font-size:1.3em;padding:0 0 .35em}th,td{font-weight:400;text-align:center;vertical-align:middle;border:0;border-right:.65pt solid #808080;border-bottom:.65pt solid #808080;padding:.23em .12em;overflow-wrap:anywhere}td small{display:block;font-size:.82em;line-height:1.4;color:#594521}th{background:white}.total td{background:#ddd}.total td:first-child{font-weight:bold}.gap td{height:.85em}.example,.note{font-size:.86em;color:#424242}.payee+.payee,.summary{margin-top:2em}.supplement{margin-top:1.5em}.supplement summary{cursor:pointer}.toolbar{text-align:right;margin-bottom:1em}.toolbar button{font:inherit;padding:.35em .7em}tr{break-inside:avoid}thead{display:table-header-group}@media print{body{max-width:none;margin:0;padding:0;font-size:11pt}.toolbar,.supplement:not([open]),.supplement summary{display:none}.payee+.payee,.summary{break-before:page;margin:0}*{-webkit-print-color-adjust:exact;print-color-adjust:exact}}'+
-    '</style><body><div class="toolbar"><button onclick="window.print()">列印 / 存 PDF</button></div>'+sheets+summary+
+    `
+    @page { size: letter portrait; margin: 53pt 72pt 54pt }
+    * { box-sizing: border-box }
+    body { max-width: 760px; margin: 24px auto; padding: 0 12px; color: black; font: 16px Arial,"PingFang TC",sans-serif }
+    section { margin: 1.5em 0; overflow-x: auto }
+    table { width: 100%; border-collapse: separate; border-spacing: 0; table-layout: fixed; border-top: .75pt solid #404040; border-left: .75pt solid #404040 }
+    caption { font-size: 13pt; font-weight: normal; line-height: 19pt; text-align: center }
+    td, th { font-weight: normal; text-align: center; vertical-align: middle; border-right: .75pt solid #404040; border-bottom: .75pt solid #404040; padding: .2em }
+    .salary { font: 10pt Arial,"PingFang TC",sans-serif }
+    .salary td, .salary th { height: 17pt; line-height: 1.1; padding: 0 1pt; overflow-wrap: anywhere }
+    .salary .gap td { height: 13.67pt }
+    .alternate-course-font td:nth-child(2) { font-family: Helvetica,"PingFang TC",sans-serif }
+    .total td { background: #ddd }
+    .total td:first-child { font-weight: bold }
+    .audit h2 { font-size: 1.05em }
+    .audit th:first-child { width: 14% }
+    .audit th:nth-child(3) { width: 15% }
+    .audit th:last-child { width: 46% }
+    .audit td:last-child { text-align: left; overflow-wrap: anywhere }
+    .example,.note { font-size: .9em }
+    .supplement { margin-top: 1em }
+    .supplement summary { cursor: pointer }
+    .toolbar { text-align: right }
+    .toolbar button { font: inherit; padding: .35em .7em }
+    tr { break-inside: avoid }
+    thead { display: table-header-group }
+    @media print {
+      body { max-width: none; margin: 0; padding: 0; font-size: 10pt }
+      section { margin: 0; overflow: visible }
+      section + section { break-before: page }
+      .toolbar,.supplement:not([open]),.supplement summary,.optional:not(:has(details[open])) { display: none }
+      * { -webkit-print-color-adjust: exact; print-color-adjust: exact }
+    }`+
+    '</style><body><div class="toolbar"><button onclick="window.print()">列印 / 存 PDF</button></div>'+sheets+summary+audits+
     (missing.length?'<p class="note">未列入本月付款的班級（未設定堂次）　'+missing.map(c=>html(c.courseName)).join('、')+'</p>':'')+'</body></html>';
 }
