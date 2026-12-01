@@ -65,7 +65,20 @@ function payeeTable(settlement, name, total, label) {
     if (columns.join('|') !== previous.join('|')) rows.push('<tr>'+headers(columns)+'</tr>');
     previous = columns;
     for (const d of c.sessionDetails || []) {
-      rows.push('<tr>'+cells(sessionValues(c,d))+'</tr>');
+      const values = sessionValues(c,d);
+      const review = [];
+      if (d.headcountSource === 'system_unverified' || d.isVerified === false) review.push('待核點名');
+      if (d.headcountSource === 'attendance_override' || d.isOverride) {
+        review.push('點名修正，原推算 '+number(d.calculatedHeadcount)+' 人');
+      }
+      const movement = c.movementSummary?.find(m => m.date === d.date && (!m.sessionNo || !d.sessionNo || m.sessionNo === d.sessionNo));
+      const joined = d.joinedNames ?? movement?.joinedNames ?? [];
+      const withdrawn = d.withdrawnNames ?? movement?.withdrawnNames ?? [];
+      if (joined.length) review.push('入班　'+joined.join('、'));
+      if (withdrawn.length) review.push('退班　'+withdrawn.join('、')+'（本堂起不計）');
+      const count = values.pop();
+      const annotationHtml = review.map(note => '<small>'+html(note)+'</small>').join('');
+      rows.push('<tr>'+cells(values)+'<td>'+html(count)+annotationHtml+'</td></tr>');
       const duration = d.hours ?? c.payrollRule?.hoursPerSession;
       if (known(duration)) hours += Number(duration);
       else allHoursKnown = false;
@@ -109,7 +122,7 @@ export function numbersPayrollHtml(settlement, {teacherName, example=''}={}) {
   const summary = !teacherName && selected.length>1 ? '<section class="summary"><table><caption>本月付款總表</caption><thead><tr>'+cells(['薪資歸屬老師','應付小計'],'th')+'</tr></thead><tbody>'+
     selected.map(([name,total])=>'<tr>'+cells([name,money(total)])+'</tr>').join('')+'<tr class="total">'+cells(['總計',money(settlement.total)])+'</tr></tbody></table></section>':'';
   return '<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+html([settlement.month,teacherName,'薪資表'].filter(Boolean).join(' '))+'</title><style>'+
-    '@page{size:A4 portrait;margin:16mm}*{box-sizing:border-box}body{max-width:760px;margin:24px auto;padding:0 12px;color:#111;font:16px Arial,"PingFang TC",sans-serif}table{width:100%;border-collapse:collapse;table-layout:fixed}caption{font-size:1.3em;padding:0 0 .35em}th,td{font-weight:400;text-align:center;vertical-align:middle;border:1px solid #404040;padding:.23em .12em;overflow-wrap:anywhere}th{background:white}.total td{background:#ddd}.total td:first-child{font-weight:bold}.gap td{height:.85em}.example,.note{font-size:.86em;color:#424242}.payee+.payee,.summary{margin-top:2em}.supplement{margin-top:1.5em}.supplement summary{cursor:pointer}.toolbar{text-align:right;margin-bottom:1em}.toolbar button{font:inherit;padding:.35em .7em}tr{break-inside:avoid}thead{display:table-header-group}@media print{body{max-width:none;margin:0;padding:0;font-size:11pt}.toolbar,.supplement:not([open]),.supplement summary{display:none}.payee+.payee,.summary{break-before:page;margin:0}*{-webkit-print-color-adjust:exact;print-color-adjust:exact}}'+
+    '@page{size:A4 portrait;margin:16mm}*{box-sizing:border-box}body{max-width:760px;margin:24px auto;padding:0 12px;color:#111;font:16px Arial,"PingFang TC",sans-serif}table{width:100%;border-collapse:separate;border-spacing:0;table-layout:fixed;border-top:.65pt solid #808080;border-left:.65pt solid #808080}caption{font-size:1.3em;padding:0 0 .35em}th,td{font-weight:400;text-align:center;vertical-align:middle;border:0;border-right:.65pt solid #808080;border-bottom:.65pt solid #808080;padding:.23em .12em;overflow-wrap:anywhere}td small{display:block;font-size:.82em;line-height:1.4;color:#594521}th{background:white}.total td{background:#ddd}.total td:first-child{font-weight:bold}.gap td{height:.85em}.example,.note{font-size:.86em;color:#424242}.payee+.payee,.summary{margin-top:2em}.supplement{margin-top:1.5em}.supplement summary{cursor:pointer}.toolbar{text-align:right;margin-bottom:1em}.toolbar button{font:inherit;padding:.35em .7em}tr{break-inside:avoid}thead{display:table-header-group}@media print{body{max-width:none;margin:0;padding:0;font-size:11pt}.toolbar,.supplement:not([open]),.supplement summary{display:none}.payee+.payee,.summary{break-before:page;margin:0}*{-webkit-print-color-adjust:exact;print-color-adjust:exact}}'+
     '</style><body><div class="toolbar"><button onclick="window.print()">列印 / 存 PDF</button></div>'+sheets+summary+
     (missing.length?'<p class="note">未列入本月付款的班級（未設定堂次）　'+missing.map(c=>html(c.courseName)).join('、')+'</p>':'')+'</body></html>';
 }

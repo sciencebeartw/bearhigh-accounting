@@ -1,4 +1,4 @@
-import {numbersPayrollHtml} from './numbers-payroll.mjs';
+import {numbersPayrollHtml} from './numbers-payroll.mjs?v=20261202_attendance_lines';
 import { packageShares, planEnrollmentMoney } from './enrollment-package.mjs';
 import { listBills, findBills, findRoster, monthEvents, rosterTabs, read115Roster, changesSince, billMovementDate, billingCourseName, calendarCourseHint, calendarGrade } from './google-accounting.mjs?v=20261202_payroll_hours';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.5/firebase-app.js';

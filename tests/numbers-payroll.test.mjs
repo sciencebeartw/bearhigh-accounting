@@ -33,3 +33,12 @@ test('舊快照保留缺少時數的空格、課程名稱及人工調整後的�
   assert.match(report,/相差 NT\$100/);
   assert.match(report,/<td>總計<\/td><td><\/td><td><\/td><td><\/td><td>NT\$300/);
 });
+
+test('未核點名與入退班姓名跟著該堂，舊快照也能由異動摘要補出姓名',()=>{
+  const c=course('測試班',perHead,335,1);
+  c.sessionDetails[0].headcountSource='system_unverified';
+  c.movementSummary=[{date:'2026-11-05',joinedNames:['示例甲'],withdrawnNames:['示例乙']}];
+  const out=numbersPayrollHtml({month:'2026-11',classes:[c],teachers:[{teacherName:'甲師',total:335}],total:335});
+  assert.match(out,/<td>1人<small>待核點名<\/small><small>入班　示例甲<\/small><small>退班　示例乙（本堂起不計）<\/small><\/td>/);
+  assert.match(out,/border-collapse:separate;border-spacing:0/);
+});
