@@ -23,25 +23,18 @@ function printTitle(title, teacher) {
   return compact || title;
 }
 
-// Verified regular class durations in the October Numbers tables. Use these
-// only for new November drafts, when the session has no recorded duration.
-const octoberThreeHourClasses = new Map([
-  ['周逸',['高一化學','高二化學','高三學測化學','高三學測地科','自然科學班']],
-  ['粘立',['高一物理','高二物理','高三學測物理']],
-  ['黃浩',['高一數學','高一竹中數學','高二數學','學測數學']],
-  ['明軒',['高一數學','高二數學','高二竹中數學','學測數學']],
-  ['小楊',['高一英文','高二英文','高三學測英文']]
-]);
-
 export function draftSessionHours(month, detail, block, teacherName, courseName) {
+  const title = detail.courseTitle || courseName || '';
+  const courseInfo = [block.course?.cohort,courseName,title].filter(Boolean).join(' ');
+  const juniorClass = /國中|國[一二三]|自然科學班/.test(courseInfo);
+  if (!juniorClass && /高中|高[一二三]|學測|分科/.test(courseInfo)) return {hours:3};
   if (known(detail.hours) && Number(detail.hours)>0) return {hours:Number(detail.hours)};
   for (const settings of [block.course,block.teacher]) {
     if (Number(settings?.hoursPerSession)>0) return {hours:Number(settings.hoursPerSession),hoursSource:'課程或老師設定'};
   }
-  if (month === '2026-11') {
-    const teacher = [...octoberThreeHourClasses.keys()].find(t=>teacherName===t || teacherName===originalSlips[t].label);
-    const title = printTitle(detail.courseTitle || courseName || '',teacher).replace(/\d+$/,'').trim();
-    if (octoberThreeHourClasses.get(teacher)?.includes(title)) return {hours:3,hoursSource:'10 月同班 Numbers 紀錄'};
+  if (month === '2026-11' && ['周逸','周逸化學'].includes(teacherName) &&
+      /^自然科學班$/.test(printTitle(title,'周逸').replace(/\d+$/,'').trim())) {
+    return {hours:3,hoursSource:'10 月同班 Numbers 紀錄'};
   }
   return {hours:null};
 }

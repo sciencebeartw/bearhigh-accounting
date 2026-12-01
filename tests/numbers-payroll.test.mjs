@@ -48,11 +48,12 @@ test('未核點名與入退班姓名跟著該堂，舊快照也能由異動摘�
   assert.match(out,/font: 10pt Arial,"PingFang TC"/);
 });
 
-test('行事曆時數優先，只有已核實同班的十一月草稿可採前月時數',()=>{
-  const resolve=(month,title,hours,block={})=>draftSessionHours(month,{courseTitle:title,hours},block,'明軒數學','');
-  assert.deepEqual(resolve('2026-11','高一明軒數學19',2.5),{hours:2.5});
-  assert.deepEqual(resolve('2026-11','高一明軒數學19',null),{hours:3,hoursSource:'10 月同班 Numbers 紀錄'});
-  assert.equal(resolve('2026-11','高一明軒數學19',null,{course:{hoursPerSession:2}}).hours,2);
-  assert.equal(resolve('2026-11','高一竹中數學19',null).hours,null);
-  assert.equal(resolve('2026-12','高一明軒數學19',null).hours,null);
+test('高中每堂三小時；國三自然科學班沿用其獨立時數來源',()=>{
+  const resolve=(month,title,hours,block={},teacher='明軒')=>draftSessionHours(month,{courseTitle:title,hours},block,teacher,'');
+  assert.deepEqual(resolve('2026-11','學測黃浩數學25',10/3),{hours:3});
+  assert.deepEqual(resolve('2026-12','課程',null,{course:{cohort:'115高二'}}),{hours:3});
+  assert.deepEqual(resolve('2026-11','高一明軒數學19',null,{teacher:{hoursPerSession:2}}),{hours:3});
+  assert.deepEqual(resolve('2026-11','自然科學班(化鈞)',2.5,{},'周逸'),{hours:2.5});
+  assert.deepEqual(resolve('2026-11','自然科學班',null,{},'周逸'),{hours:3,hoursSource:'10 月同班 Numbers 紀錄'});
+  assert.deepEqual(resolve('2026-12','自然科學班',null,{},'周逸'),{hours:null});
 });
