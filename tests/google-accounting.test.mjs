@@ -55,3 +55,11 @@ test('calendar model receives curriculum terms and rejects invented course indic
   const mock=async()=>({ok:true,json:async()=>({output:[{content:[{type:'output_text',text:'{"indices":[99]}'}]}]})});
   await assert.rejects(classifyCalendar({titles:['物理'],courses:['高一物理']},'test',mock),/invalid-model-result/);
 });
+
+test('行事曆用起訖計算堂課時數，全天事件保留空白',async()=>{
+  const start={dateTime:'2026-11-01T15:00:00+08:00'};
+  const end={dateTime:'2026-11-01T17:30:00+08:00'};
+  const result=await monthEvents(async()=>({items:[{summary:'物理',start,end},{summary:'數學',start:{date:'2026-11-02'},end:{date:'2026-11-03'}}]}),'2026-11');
+  assert.equal(result[0].hours,2.5);
+  assert.equal(result[1].hours,undefined);
+});

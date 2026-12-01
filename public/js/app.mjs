@@ -1,5 +1,6 @@
+import {numbersPayrollHtml} from './numbers-payroll.mjs';
 import { packageShares, planEnrollmentMoney } from './enrollment-package.mjs';
-import { listBills, findBills, findRoster, monthEvents, rosterTabs, read115Roster, changesSince, billMovementDate, billingCourseName, calendarCourseHint, calendarGrade } from './google-accounting.mjs';
+import { listBills, findBills, findRoster, monthEvents, rosterTabs, read115Roster, changesSince, billMovementDate, billingCourseName, calendarCourseHint, calendarGrade } from './google-accounting.mjs?v=20261202_payroll_hours';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.5/firebase-app.js';
 import {
   getAuth,
@@ -35,7 +36,7 @@ import {
   parseCourseSessionDates,
   sessionDatesToText,
   validateSessionDatePlan
-} from './sessions.mjs';
+} from './sessions.mjs?v=20261202_payroll_hours';
 import { mergeCleanTeacherRows } from './clean-teacher-rows.mjs';
 import {
   buildReceivableReallocation,
@@ -3829,6 +3830,8 @@ function syncPayrollSessionPlanEditor(force = false) {
   payrollSessionVerificationDraft = Object.fromEntries((plan?.sessions || []).map((session) => [
     payrollSessionDraftKey(session),
     {
+      courseTitle: session.courseTitle || '',
+      hours: session.hours ?? null,
       verifiedHeadcount: session.verifiedHeadcount ?? '',
       verificationNote: session.verificationNote || ''
     }
@@ -4461,6 +4464,9 @@ function buildPayrollSettlementClass(block, settings) {
     rosterKey: block.key,
     teacherName,
     courseName: block.title || '',
+    printCourseName: block.course ? [calendarGrade(block.course.cohort), block.course.courseName]
+      .filter((part, index) => part && (index || !block.course.courseName?.includes(part))).join('') : block.title,
+    payrollRule: method.rule,
     methodKind: method.kind,
     methodLabel: method.label,
     sessionCount: sessions.length,
@@ -4493,6 +4499,8 @@ function buildPayrollSettlementClass(block, settings) {
       sessionNo,
       date: session.date || '',
       sessionStatus: session.status || '',
+      courseTitle: session.courseTitle || '',
+      hours: session.hours ?? (parseNumber(block.course?.hoursPerSession || block.teacher?.hoursPerSession) || null),
       headcount,
       calculatedHeadcount: session.calculatedHeadcount,
       verifiedHeadcount: session.verifiedHeadcount,
@@ -4552,7 +4560,7 @@ function buildPayrollSettlementData() {
 
   const teacherMap = new Map();
   for (const row of classes.filter((item) => item.sessionCount > 0)) {
-    const key = `${row.teacherName}::${row.methodLabel}`;
+    const key = row.teacherName;
     const current = teacherMap.get(key) || {
       key,
       teacherName: row.teacherName,
@@ -4562,6 +4570,7 @@ function buildPayrollSettlementData() {
       personSessions: 0,
       total: 0
     };
+    if (current.methodLabel !== row.methodLabel) current.methodLabel = '依各班計薪規則';
     current.classCount += 1;
     current.sessionCount += row.sessionCount;
     current.personSessions += row.personSessions;
@@ -4611,6 +4620,7 @@ function importedPayrollCourseBase(courseName) {
 }
 
 function importedPayrollHeadcount(row, headers) {
+  if (row.K != null && /^\d+(?:人)?$/.test(String(row.K).trim())) return Number(String(row.K).replace('人',''));
   const total = parseNumber(row.J);
   const shareAmount = parseNumber(row.I);
   if (headers.I?.includes('人數津貼')) {
@@ -4664,6 +4674,7 @@ function buildPayrollSettlementFromImportedPayroll() {
         rosterKey: '',
         teacherName,
         courseName: courseBase,
+        rateHeaders: [headers.G || '計薪基準',headers.I || '分潤／津貼'],
         methodKind: 'importedNumbers',
         methodLabel: 'Numbers 匯入薪資表',
         sessionCount: 0,
@@ -4677,7 +4688,8 @@ function buildPayrollSettlementFromImportedPayroll() {
       const headcount = importedPayrollHeadcount(row, headers);
       current.sessionDetails.push({
         sessionNo: current.sessionDetails.length + 1,
-        date: importedPayrollDateToIso(row.A),
+        date: normalizeIsoDate(row.A) || importedPayrollDateToIso(row.A),
+        courseTitle: courseName, hours: row.C ?? null, baseValue: row.G ?? null, shareValue: row.I ?? null,
         headcount,
         amount
       });
@@ -4798,187 +4810,17 @@ function renderPayrollSettlementArchive() {
 }
 
 function buildPayrollSettlementPrintHtml(settlement) {
-  const generatedAt = new Date(settlement.generatedAt).toLocaleString('zh-TW', { hour12: false });
-  const teacherRows = settlement.teachers.map((teacher) => `
-    <tr>
-      <td>${escapeHtml(teacher.teacherName)}</td>
-      <td>${escapeHtml(teacher.methodLabel)}</td>
-      <td class="money">${formatMoney(teacher.classCount)}</td>
-      <td class="money">${formatMoney(teacher.sessionCount)}</td>
-      <td class="money">${formatMoney(teacher.personSessions)}</td>
-      <td class="money">${formatMoney(teacher.total)}</td>
-    </tr>
-  `).join('');
-  const classRows = settlement.classes
-    .filter((row) => row.sessionCount > 0)
-    .map((row) => {
-      const detailText = row.sessionDetails
-        .map((detail) => `第${formatMoney(detail.sessionNo)}堂 ${detail.date}${detail.sessionStatus ? ` [${detail.sessionStatus}]` : ''} ${formatMoney(detail.headcount)}人${detail.headcountDifference ? `（系統 ${formatMoney(detail.calculatedHeadcount)}，${detail.verificationNote || '差異未說明'}）` : ''} $${formatMoney(detail.amount)}`)
-        .join(' / ');
-      return `
-        <tr>
-          <td>${escapeHtml(row.teacherName)}</td>
-          <td>${escapeHtml(row.courseName)}</td>
-          <td>${escapeHtml(row.headcountText)}</td>
-          <td>${escapeHtml(row.methodLabel)}</td>
-          <td>${escapeHtml(detailText)}</td>
-          <td class="money">${formatMoney(row.total)}</td>
-        </tr>
-      `;
-    }).join('');
-  const missingRows = settlement.classes
-    .filter((row) => row.sessionCount === 0)
-    .map((row) => `${row.teacherName}｜${row.courseName}`)
-    .join('、');
-  return `<!doctype html>
-<html>
-<head>
-  <meta charset="utf-8">
-  <title>山熊升大老師薪資總表 ${escapeHtml(settlement.month)}</title>
-  <style>
-    body { color: #102a3a; font-family: "Microsoft JhengHei", Arial, sans-serif; margin: 24px; }
-    h1 { font-size: 24px; margin: 0 0 10px; }
-    h2 { font-size: 17px; margin: 22px 0 8px; }
-    table { border-collapse: collapse; width: 100%; }
-    th, td { border: 1px solid #9fb7c7; padding: 7px 9px; vertical-align: top; }
-    th { background: #e8f4fb; font-weight: 700; }
-    .money { text-align: right; white-space: nowrap; }
-    .meta { color: #49606d; margin: 0 0 16px; }
-    .total { font-size: 20px; font-weight: 800; text-align: right; }
-    .warn { color: #9a5b00; font-size: 13px; margin-top: 12px; }
-    @media print { body { margin: 12mm; } }
-  </style>
-</head>
-<body>
-  <h1>山熊升大老師薪資總表</h1>
-  <p class="meta">月份：${escapeHtml(settlement.month)}｜製表：${escapeHtml(generatedAt)}</p>
-  <p class="total">應付總額：$${formatMoney(settlement.total)}</p>
-  <h2>老師付款小計</h2>
-  <table>
-    <thead>
-      <tr><th>老師</th><th>計算方式</th><th>課程數</th><th>堂數</th><th>人次</th><th>應付小計</th></tr>
-    </thead>
-    <tbody>${teacherRows || `<tr><td colspan="6">尚無已設定堂次的課程</td></tr>`}</tbody>
-  </table>
-  <h2>班級明細</h2>
-  <table>
-    <thead>
-      <tr><th>老師</th><th>班級 / 課程</th><th>人數變化</th><th>計算方式</th><th>堂次明細</th><th>小計</th></tr>
-    </thead>
-    <tbody>${classRows || `<tr><td colspan="6">尚無已設定堂次的課程</td></tr>`}</tbody>
-  </table>
-  ${missingRows ? `<p class="warn">未列入付款，因為尚未設定堂次日期：${escapeHtml(missingRows)}</p>` : ''}
-</body>
-</html>`;
+  return numbersPayrollHtml(settlement);
 }
 
 function settlementTeacherKey(teacher) {
   return teacher?.key || `${teacher?.teacherName || ''}::${teacher?.methodLabel || ''}`;
 }
 
-function settlementClassesForTeacher(settlement, teacher) {
-  return (settlement?.classes || []).filter((row) => (
-    row.sessionCount > 0 &&
-    row.teacherName === teacher.teacherName &&
-    row.methodLabel === teacher.methodLabel
-  ));
-}
-
-function buildPayrollSettlementTeacherPrintHtml(settlement, teacherKey) {
-  const teacher = (settlement?.teachers || []).find((row) => settlementTeacherKey(row) === teacherKey);
-  if (!teacher) return '';
-  const generatedAt = new Date(settlement.generatedAt).toLocaleString('zh-TW', { hour12: false });
-  const teacherClasses = settlementClassesForTeacher(settlement, teacher);
-  const classRows = teacherClasses
-    .map((row) => {
-      const detailText = (row.sessionDetails || [])
-        .map((detail) => `第${formatMoney(detail.sessionNo)}堂 ${detail.date}${detail.sessionStatus ? ` [${detail.sessionStatus}]` : ''} ${formatMoney(detail.headcount)}人${detail.headcountDifference ? `（系統 ${formatMoney(detail.calculatedHeadcount)}，${detail.verificationNote || '差異未說明'}）` : ''} $${formatMoney(detail.amount)}`)
-        .join(' / ');
-      return `
-        <tr>
-          <td>${escapeHtml(row.courseName)}</td>
-          <td class="money">${formatMoney(row.sessionCount)}</td>
-          <td>${escapeHtml(row.headcountText)}</td>
-          <td>${escapeHtml(detailText)}</td>
-          <td class="money">${formatMoney(row.total)}</td>
-        </tr>
-      `;
-    }).join('');
-  const movementRows = teacherClasses.flatMap((row) => (row.movementSummary || []).map((movement) => ({
-    courseName: row.courseName,
-    ...movement
-  }))).sort((a, b) => `${a.date}-${a.sessionNo}`.localeCompare(`${b.date}-${b.sessionNo}`));
-  const movementTableRows = movementRows.map((movement) => `
-    <tr>
-      <td>${escapeHtml(movement.date || '')}</td>
-      <td>${escapeHtml(movement.courseName || '')}</td>
-      <td>${escapeHtml((movement.joinedNames || []).join('、') || '—')}</td>
-      <td>${escapeHtml((movement.withdrawnNames || []).join('、') || '—')}</td>
-    </tr>
-  `).join('');
-  return `<!doctype html>
-<html lang="zh-Hant">
-<head>
-  <meta charset="utf-8">
-  <title>${escapeHtml(settlement.month)} ${escapeHtml(teacher.teacherName)} 薪資表</title>
-  <style>
-    @page { size: A4 portrait; margin: 12mm; }
-    * { box-sizing: border-box; }
-    body { color: #102a3a; font-family: -apple-system, BlinkMacSystemFont, "Microsoft JhengHei", Arial, sans-serif; margin: 0; }
-    h1 { font-size: 22px; margin: 0 0 14px; text-align: center; }
-    h2 { font-size: 16px; margin: 18px 0 7px; }
-    .toolbar { margin: 0 0 12px; text-align: right; }
-    .toolbar button { background: #237fa6; border: 0; border-radius: 8px; color: white; cursor: pointer; font: inherit; font-weight: 700; padding: 8px 14px; }
-    .meta { border: 1px solid #9fb9c7; border-radius: 8px; display: grid; grid-template-columns: repeat(2, 1fr); margin-bottom: 12px; overflow: hidden; }
-    .meta div { border-bottom: 1px solid #d6e3ea; padding: 8px 10px; }
-    .meta div:nth-last-child(-n + 2) { border-bottom: 0; }
-    .label { color: #5c6f7b; display: block; font-size: 12px; font-weight: 700; margin-bottom: 2px; }
-    table { border-collapse: collapse; font-size: 12px; width: 100%; }
-    th, td { border: 1px solid #9fb9c7; padding: 6px 7px; vertical-align: top; }
-    th { background: #e3f3f9; color: #14232e; }
-    .money { font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
-    .total { font-size: 20px; font-weight: 800; margin: 14px 0; text-align: right; }
-    .sign { display: grid; gap: 12px; grid-template-columns: repeat(3, 1fr); margin-top: 22px; }
-    .sign div { border-bottom: 1px solid #14232e; height: 46px; padding-top: 28px; }
-    @media print { .toolbar { display: none; } }
-  </style>
-</head>
-<body>
-  <div class="toolbar"><button onclick="window.print()">列印 / 存 PDF</button></div>
-  <h1>山熊升大老師薪資表</h1>
-  <section class="meta">
-    <div><span class="label">月份</span>${escapeHtml(settlement.month)}</div>
-    <div><span class="label">老師</span>${escapeHtml(teacher.teacherName)}</div>
-    <div><span class="label">計算方式</span>${escapeHtml(teacher.methodLabel)}</div>
-    <div><span class="label">製表時間</span>${escapeHtml(generatedAt)}</div>
-    <div><span class="label">課程數</span>${formatMoney(teacher.classCount)}</div>
-    <div><span class="label">堂數 / 人次</span>${formatMoney(teacher.sessionCount)} 堂 / ${formatMoney(teacher.personSessions)} 人次</div>
-  </section>
-  <p class="total">應付小計：$${formatMoney(teacher.total)}</p>
-  <table>
-    <thead>
-      <tr><th>班級 / 課程</th><th>堂數</th><th>人數變化</th><th>堂次明細</th><th>小計</th></tr>
-    </thead>
-    <tbody>${classRows || `<tr><td colspan="5">尚無已設定堂次的課程</td></tr>`}</tbody>
-  </table>
-  <h2>本月進退班異動</h2>
-  <table>
-    <thead><tr><th>生效日期</th><th>班級 / 課程</th><th>加入（當堂起計）</th><th>退出（當堂不計）</th></tr></thead>
-    <tbody>${movementTableRows || `<tr><td colspan="4">本月無進退班異動</td></tr>`}</tbody>
-  </table>
-  <section class="sign">
-    <div>製表</div>
-    <div>覆核</div>
-    <div>付款確認</div>
-  </section>
-</body>
-</html>`;
-}
-
 function openPayrollSettlementTeacherPrint(settlement, teacherKey) {
-  const html = buildPayrollSettlementTeacherPrintHtml(settlement, teacherKey);
-  if (!html) return;
-  const teacher = (settlement.teachers || []).find((row) => settlementTeacherKey(row) === teacherKey);
+  const teacher = (settlement.teachers || []).find(row => settlementTeacherKey(row) === teacherKey);
+  if (!teacher) return;
+  const html = numbersPayrollHtml(settlement, {teacherName:teacher.teacherName});
   const popup = window.open('', '_blank');
   if (!popup) {
     downloadFile(`bearhigh-payroll-${filenameSafe(settlement.month)}-${filenameSafe(teacher?.teacherName || 'teacher')}.html`, html, 'text/html;charset=utf-8');
@@ -5054,102 +4896,14 @@ function buildPayrollXls(preview) {
 </html>`;
 }
 
-function buildPayrollPrintHtml(preview) {
-  const generatedAt = new Date().toLocaleString('zh-TW', { hour12: false });
-  const sessionDateText = (preview.sessionDates || [])
-    .map((session) => `第 ${session.sessionNo} 堂 ${session.date}${session.status ? ` [${session.status}]` : ''}`)
-    .join(' / ');
-  const detailRows = preview.rows.map((row, index) => `
-    <tr>
-      <td>${index + 1}</td>
-      <td>${escapeHtml(row.studentName)}</td>
-      <td>${escapeHtml(row.school)}</td>
-      <td class="money">${formatMoney(row.singleRevenue)}</td>
-      <td class="money">${formatMoney(row.sessionCount)}</td>
-      <td>${escapeHtml(row.eventNote || '')}</td>
-      <td class="money">${formatMoney(row.revenue)}</td>
-    </tr>
-  `).join('');
-  const movementRows = (preview.movementSummary || []).map((movement) => `
-    <tr>
-      <td>${escapeHtml(movement.date || '')}</td>
-      <td>${escapeHtml((movement.joinedNames || []).join('、') || '—')}</td>
-      <td>${escapeHtml((movement.withdrawnNames || []).join('、') || '—')}</td>
-    </tr>
-  `).join('');
-
-  return `<!doctype html>
-<html lang="zh-Hant">
-<head>
-  <meta charset="utf-8">
-  <title>山熊升大老師薪資表</title>
-  <style>
-    @page { size: A4 portrait; margin: 12mm; }
-    * { box-sizing: border-box; }
-    body { color: #14232e; font-family: -apple-system, BlinkMacSystemFont, "Microsoft JhengHei", Arial, sans-serif; margin: 0; }
-    h1 { font-size: 22px; margin: 0 0 14px; text-align: center; }
-    h2 { font-size: 16px; margin: 18px 0 7px; }
-    .meta { border: 1px solid #9fb9c7; border-radius: 8px; display: grid; grid-template-columns: repeat(2, 1fr); margin-bottom: 12px; overflow: hidden; }
-    .meta div { border-bottom: 1px solid #d6e3ea; padding: 8px 10px; }
-    .meta div:nth-last-child(-n + 2) { border-bottom: 0; }
-    .label { color: #5c6f7b; display: block; font-size: 12px; font-weight: 700; margin-bottom: 2px; }
-    table { border-collapse: collapse; font-size: 12px; width: 100%; }
-    th, td { border: 1px solid #9fb9c7; padding: 6px 7px; vertical-align: top; }
-    th { background: #e3f3f9; color: #14232e; }
-    .money { font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
-    .summary { margin-top: 12px; }
-    .summary th { text-align: right; }
-    .sign { display: grid; gap: 10px; grid-template-columns: repeat(3, 1fr); margin-top: 18px; }
-    .sign div { border-bottom: 1px solid #14232e; height: 44px; padding-top: 26px; }
-    .toolbar { margin: 0 0 12px; text-align: right; }
-    .toolbar button { background: #237fa6; border: 0; border-radius: 8px; color: white; cursor: pointer; font: inherit; font-weight: 700; padding: 8px 14px; }
-    @media print { .toolbar { display: none; } }
-  </style>
-</head>
-<body>
-  <div class="toolbar"><button onclick="window.print()">列印 / 存 PDF</button></div>
-  <h1>山熊升大老師薪資表</h1>
-  <section class="meta">
-    <div><span class="label">月份</span>${escapeHtml(preview.month || '')}</div>
-    <div><span class="label">老師</span>${escapeHtml(preview.teacherName)}</div>
-    <div><span class="label">班級 / 課程</span>${escapeHtml(preview.courseName)}</div>
-    <div><span class="label">名單來源</span>${escapeHtml(preview.rosterSheet || '')}</div>
-    <div><span class="label">計算方式</span>${escapeHtml(payrollMethodLabel(preview))}</div>
-    <div><span class="label">本月堂數</span>${formatMoney(preview.sessionCount)}</div>
-    <div><span class="label">堂次日期</span>${escapeHtml(sessionDateText || '未設定')}</div>
-    <div><span class="label">產生時間</span>${escapeHtml(generatedAt)}</div>
-  </section>
-  <table>
-    <thead>
-      <tr>
-        <th>#</th>
-        <th>學生</th>
-        <th>學校</th>
-        <th>單堂收入</th>
-        <th>有效堂數</th>
-        <th>異動</th>
-        <th>收入小計</th>
-      </tr>
-    </thead>
-    <tbody>${detailRows}</tbody>
-  </table>
-  <table class="summary">
-    <tr><th>學生收入合計</th><td class="money">${formatMoney(preview.revenueTotal)}</td><th>老師基礎薪資</th><td class="money">${formatMoney(preview.teacherBase)}</td></tr>
-    <tr><th>調整</th><td class="money">${formatMoney(preview.adjustment)}</td><th>老師小計</th><td class="money">${formatMoney(preview.total)}</td></tr>
-    <tr><th>備註</th><td colspan="3">${escapeHtml(preview.note || '')}</td></tr>
-  </table>
-  <h2>本月進退班異動</h2>
-  <table>
-    <thead><tr><th>生效日期</th><th>加入（當堂起計）</th><th>退出（當堂不計）</th></tr></thead>
-    <tbody>${movementRows || `<tr><td colspan="3">本月無進退班異動</td></tr>`}</tbody>
-  </table>
-  <section class="sign">
-    <div>製表</div>
-    <div>覆核</div>
-    <div>老師確認</div>
-  </section>
-</body>
-</html>`;
+function numbersPreviewHtml(preview) {
+  const sessionDetails = preview.sessionHeadcounts.map(d => ({...d,sessionStatus:d.status,
+    amount:payrollAmountForSession(preview.payrollRule, d.headcount)}));
+  const course = {...preview,sessionDetails,total:preview.teacherBase};
+  const teacher = {teacherName:preview.teacherName,total:preview.total};
+  const settlement = {month:preview.month,classes:[course],teachers:[teacher],total:preview.total};
+  const example = preview.adjustment ? `本班試算　人工調整 ${formatMoney(preview.adjustment)} 元　${preview.note || ''}` : '本班試算';
+  return numbersPayrollHtml(settlement,{teacherName:preview.teacherName,example});
 }
 
 function accountingRef(path = '') {
@@ -7391,7 +7145,7 @@ elements.exportPayrollPreviewCsv.addEventListener('click', () => {
 elements.exportPayrollPreviewPrint.addEventListener('click', () => {
   if (!payrollPreview) return;
   const popup = window.open('', '_blank');
-  const html = buildPayrollPrintHtml(payrollPreview);
+  const html = numbersPreviewHtml(payrollPreview);
   if (!popup) {
     downloadFile('bearhigh-payroll-print.html', html, 'text/html;charset=utf-8');
     setCloudStatus('瀏覽器封鎖列印視窗，已改下載 HTML，可開啟後列印成 PDF');
@@ -8747,23 +8501,36 @@ el('calendarLookup').onclick=async e=>{
       if (key!==selectedPayrollSessionPlanKey()) throw Error('班別或月份已變更，請重新讀取行事曆。');
       const dates=choices.filter(c=>c.check.checked).map(c=>c.date);
       if (!dates.length || new Set(dates).size!==dates.length) throw Error('請勾選本班的上課事件，同日多堂請人工核對。');
-      addCalendarDraft(dates,panel);
+      addCalendarDraft(choices.filter(c=>c.check.checked),panel);
     }));
   } catch(err) {panel.textContent=err.message;} finally {button.disabled=false;}
 };
-function addCalendarDraft(dates,panel) {
-      const rows=currentPayrollSessionRows();
-      if (validateSessionDatePlan(rows).length || elements.payrollSessionDates.value.trim() && !rows.length) throw Error('請先核對現有日期草稿。');
-      const merged=[...rows,...dates.filter(d=>!rows.some(r=>r.date===d)).map(date=>({date}))].sort((a,b)=>a.date.localeCompare(b.date));
-      if (merged.length===rows.length) {message(panel,'勾選日期都已在草稿內。');return;}
-      const ordered = merged.map((r,i)=>({...r,sessionNo:i+1}));
-      payrollSessionVerificationDraft = Object.fromEntries(ordered.filter(r => r.verifiedHeadcount != null || r.verificationNote).map(r => [
-        payrollSessionDraftKey(r),{verifiedHeadcount:r.verifiedHeadcount ?? '',verificationNote:r.verificationNote || ''}
-      ]));
-      elements.payrollSessionDates.value=sessionDatesToText(ordered);
-      elements.payrollCalcSessions.value=merged.length;
-      elements.payrollCalendarChecked.checked=false;
-      elements.payrollSessionDates.dispatchEvent(new Event('input'));panel.replaceChildren();
+function addCalendarDraft(events,panel) {
+  const rows = currentPayrollSessionRows();
+  if (validateSessionDatePlan(rows).length || (elements.payrollSessionDates.value.trim() && !rows.length)) throw Error('請先核對現有日期草稿。');
+  const byDate = new Map(rows.map(row=>[row.date,row]));
+  let changed = false;
+  for (const event of events) {
+    const original = byDate.get(event.date);
+    const hours = event.hours ?? null;
+    if (original?.courseTitle === event.title && (original.hours ?? null) === hours) continue;
+    byDate.set(event.date,{...original,date:event.date,courseTitle:event.title,hours});
+    changed = true;
+  }
+  panel.replaceChildren();
+  if (!changed) {
+    message(panel,'勾選的日期、課名與時數都已在草稿中。');
+    return;
+  }
+  const ordered = [...byDate.values()].sort((a,b)=>a.date.localeCompare(b.date)).map((row,i)=>({...row,sessionNo:i+1}));
+  payrollSessionVerificationDraft = Object.fromEntries(ordered.map(row=>[payrollSessionDraftKey(row),{
+    courseTitle:row.courseTitle || '', hours:row.hours ?? null, verifiedHeadcount:row.verifiedHeadcount ?? '', verificationNote:row.verificationNote || ''
+  }]));
+  elements.payrollSessionDates.value = sessionDatesToText(ordered);
+  elements.payrollCalcSessions.value = ordered.length;
+  elements.payrollCalendarChecked.checked = false;
+  elements.payrollSessionDates.dispatchEvent(new Event('input'));
+  message(panel,'已帶入草稿，請核對日期與點名後儲存。');
 }
 
 // These reviews compare the signed-in App view with on-demand Google reads.
@@ -9001,7 +8768,7 @@ startReview('reviewCalendar',async active=>{
       if(new Set(dates).size!==dates.length)throw Error('同班同日多筆事件，請在堂次工具核對。');
       syncPayrollMonthFields(month);setActiveTab('payroll');
       openPayrollRosterBlock('manualCourse::'+course.id);
-      addCalendarDraft(dates,el('calendarCandidates'));
+      addCalendarDraft(group,el('calendarCandidates'));
     }));
   }
 });

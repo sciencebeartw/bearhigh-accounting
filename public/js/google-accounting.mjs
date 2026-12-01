@@ -67,7 +67,7 @@ export async function monthEvents(get, month) {
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw Error('請選擇月份。');
   const [y,m]=month.split('-').map(Number);
   const next=new Date(Date.UTC(y,m,1)).toISOString().slice(0,10);
-  const p=new URLSearchParams({timeMin:month+'-01T00:00:00+08:00',timeMax:next+'T00:00:00+08:00',timeZone:'Asia/Taipei',singleEvents:'true',orderBy:'startTime',maxResults:'250',fields:'nextPageToken,items(id,summary,start,status)'});
+  const p=new URLSearchParams({timeMin:month+'-01T00:00:00+08:00',timeMax:next+'T00:00:00+08:00',timeZone:'Asia/Taipei',singleEvents:'true',orderBy:'startTime',maxResults:'250',fields:'nextPageToken,items(id,summary,start,end,status)'});
   const events=[];
   const taipeiDay = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Taipei' });
   do {
@@ -76,7 +76,8 @@ export async function monthEvents(get, month) {
       if (item.status === 'cancelled') continue;
       const start = item.start;
       const day = start?.date ?? (start?.dateTime && taipeiDay.format(new Date(start.dateTime)));
-      if (day?.startsWith(month)) events.push({date: day, title: norm(item.summary)});
+      const hours = (Date.parse(item.end?.dateTime) - Date.parse(start?.dateTime)) / 3600000;
+      if (day?.startsWith(month)) events.push({date:day,title:norm(item.summary),...(hours>0 && hours<24 ? {hours} : {})});
     }
     if (!page.nextPageToken) break;
     p.set('pageToken',page.nextPageToken);

@@ -212,6 +212,8 @@ export function applySessionAttendanceVerification(calculatedRows = [], sessionD
     const isOverride = difference !== null && difference !== 0;
     return {
       ...row,
+      ...(verification.courseTitle ? {courseTitle:verification.courseTitle} : {}),
+      ...(verification.hours != null ? {hours:verification.hours} : {}),
       calculatedHeadcount,
       verifiedHeadcount,
       verificationNote,
