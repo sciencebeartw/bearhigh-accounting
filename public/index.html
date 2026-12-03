@@ -11,7 +11,7 @@
     <link rel="apple-touch-icon" href="./accounting-touch-icon.png">
     <link rel="icon" type="image/png" sizes="192x192" href="./accounting-icon-192.png">
     <link rel="manifest" href="./accounting.webmanifest">
-    <link rel="stylesheet" href="./styles.css?v=20261203_teacher_review">
+    <link rel="stylesheet" href="./styles.css?v=20261203_review_flow">
   </head>
   <body>
     <section class="login-gate" id="loginGate">
@@ -470,8 +470,9 @@
               <label>
                 <span>學費分攤方式</span>
                 <select name="pricingMode" id="quickEnrollmentPricingMode">
-                  <option value="general_current">一般 21,600 制（自動合報分攤）</option>
-                  <option value="manual">特殊套餐／逐科人工確認</option>
+                  <option value="general_current">一般整期（同學期加科重算合報）</option>
+                  <option value="per_session">中途進班，按剩餘堂數收費</option>
+                  <option value="manual">按各科定價／人工確認（含學測、分科）</option>
                 </select>
               </label>
               <div class="wide" id="enrollmentSourceBill"></div>
@@ -677,9 +678,9 @@
           <div class="section-heading">
             <div>
               <h2>老師薪資</h2>
-              <p class="muted">選月份和老師，再按班級旁的「處理核對」，逐堂確認日期、人數與進退班。</p>
+              <p class="muted">選月份和老師，從第一個待核班級開始。</p>
             </div>
-            <button class="primary" id="openLegacyPayroll" type="button">補堂次／詳細計算</button>
+            <button class="ghost" id="openLegacyPayroll" type="button">全部老師的詳細工具</button>
           </div>
           <div class="matrix-filter-bar">
             <div class="matrix-filter-title">薪資篩選</div>
@@ -940,7 +941,10 @@
         </section>
 
         <div class="section-heading" id="payrollClassReviewHeading">
-          <h2 id="payrollClassReviewTitle"></h2>
+          <div>
+            <h2 id="payrollClassReviewTitle"></h2>
+            <p class="muted" id="payrollClassReviewPosition"></p>
+          </div>
           <button type="button" class="ghost" id="returnToPayrollLedger">返回老師的班級列表</button>
         </div>
         <section class="form-grid payroll-builder">
@@ -954,40 +958,54 @@
               <option value="">請先載入匯入資料</option>
             </select>
           </label>
-          <label>
+          <label class="payroll-context-selector">
             <span>老師</span>
             <input id="payrollCalcTeacher" autocomplete="off">
           </label>
-          <label>
-            <span>本月堂數</span>
-            <input id="payrollCalcSessions" inputmode="numeric" value="4">
-          </label>
-          <label class="wide">
-            <span>本月上課日期</span>
-            <textarea id="payrollSessionDates" rows="4" placeholder="一行一堂：2026-06-01&#10;特殊堂次可記：2026-06-19 | 不收費"></textarea>
-          </label>
-          <div class="session-tools wide">
-            <button type="button" class="ghost" id="calendarLookup">從高中部行事曆選本月堂次</button>
-            <div id="calendarCandidates" aria-live="polite"></div>
-            <div id="payrollSessionSummary" class="muted">選擇老師名單區塊與月份後，可儲存本月堂次日期。</div>
+          <details id="reviewDateEditor" class="wide">
+            <summary>調整堂數與上課日期</summary>
+            <label>
+              <span>本月堂數</span>
+              <input id="payrollCalcSessions" inputmode="numeric" value="4">
+            </label>
+            <label class="wide">
+              <span>本月上課日期</span>
+              <textarea id="payrollSessionDates" rows="4" placeholder="一行一堂：2026-06-01&#10;特殊堂次可記：2026-06-19 | 不收費"></textarea>
+            </label>
+            <div class="session-tools wide">
+              <button type="button" class="ghost" id="calendarLookup">從高中部行事曆選本月堂次</button>
+              <div id="calendarCandidates" aria-live="polite"></div>
+            </div>
+          </details>
+          <div class="wide" id="payrollSessionSummary" aria-live="polite"></div>
+          <div class="wide">
             <div class="session-review-actions">
               <label class="checkbox-line compact-checkbox">
                 <input id="payrollCalendarChecked" type="checkbox">
                 <span>已核對 Google 行事曆堂次</span>
               </label>
-              <button class="ghost" id="savePayrollSessionPlan" type="button" disabled>儲存日期與點名核對</button>
+
             </div>
           </div>
           <div class="wide session-headcount-preview" id="payrollSessionHeadcount">
             <p class="muted">輸入本月上課日期後，這裡會逐堂顯示計薪人數與進退班。</p>
           </div>
+          <dialog id="payrollLookup" aria-labelledby="lookupTitle">
+            <h2 id="lookupTitle">本堂名單與進退班</h2>
+            <p id="lookupRoster"></p>
+            <label>查學生姓名<input id="payrollLookupStudent" autocomplete="off"></label>
+            <div id="lookupResult" aria-live="polite"></div>
+            <button type="button" class="ghost" id="lookupClose">回本堂核對</button>
+          </dialog>
           <div class="payroll-inline-event wide">
             <div class="section-heading">
               <div>
                 <h2>本班本月進退班</h2>
-                <p class="muted">只有中途加入或退出才填；可填日期，也可直接填第幾堂，手填第幾堂會優先計算。</p>
+                <p class="muted">進班當堂加一人，退班當堂扣一人。填生效日期即可，只有缺日期時才用第幾堂。</p>
               </div>
             </div>
+            <div id="payrollEventList" class="mini-record-list"></div>
+            <details id="reviewMovementEditor"><summary>登記本班進退班</summary>
             <div class="quick-event-grid">
               <label>
                 <span>學生</span>
@@ -1015,7 +1033,12 @@
               </label>
               <button class="primary" id="savePayrollEvent" type="button">加入本班異動</button>
             </div>
-            <div id="payrollEventList" class="mini-record-list"></div>
+            </details>
+          </div>
+          <div class="review-save-actions wide">
+            <button class="ghost" id="savePayrollSessionPlan" type="button" disabled>儲存目前進度</button>
+            <button class="primary" id="finishPayrollClass" type="button">核對完成，下一班</button>
+            <span id="reviewSaveFeedback" role="status"></span>
           </div>
           <label hidden>
             <span>分潤比例 %</span>
@@ -2036,6 +2059,6 @@
       </tr>
     </template>
 
-    <script type="module" src="./js/app.mjs?v=20261203_teacher_review"></script>
+    <script type="module" src="./js/app.mjs?v=20261203_review_flow"></script>
   </body>
 </html>

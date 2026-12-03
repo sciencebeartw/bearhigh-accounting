@@ -1677,3 +1677,70 @@ tr.is-selected td {
   flex-wrap: wrap;
   margin-bottom: 1rem;
 }
+
+#finishPayrollClass,
+.single-class-review > .payroll-builder ~ *,
+.single-class-review #payrollRuleSummary,
+.single-class-review #payrollRuleSummary ~ * {
+  display: none;
+}
+
+.single-class-review #finishPayrollClass { display: inline-flex; }
+
+.review-save-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .75rem;
+}
+
+#reviewDateEditor summary, #reviewMovementEditor summary {
+  cursor: pointer;
+  color: var(--ink);
+  font-weight: 700;
+  padding: .6rem 0;
+}
+
+#reviewDateEditor[open] label { margin-bottom: .75rem; }
+.single-class-review .payroll-builder { grid-template-columns: minmax(0, 1fr); }
+.single-class-review .embedded-table table { min-width: 0; }
+
+@media (max-width: 740px) {
+  .single-class-review #payrollSessionHeadcount thead { display: none; }
+  .single-class-review #payrollSessionHeadcount :is(table, tbody) { display: block; }
+  .single-class-review #payrollSessionHeadcount tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: .5rem;
+    border-bottom: 1px solid var(--line);
+    padding: .8rem;
+  }
+  .single-class-review #payrollSessionHeadcount td {
+    padding: 0;
+    border: 0;
+    text-align: left;
+    white-space: normal;
+    min-width: 0;
+  }
+  .single-class-review #payrollSessionHeadcount input { min-width: 0; width: 100%; }
+  .single-class-review #payrollSessionHeadcount td::before {
+    content: attr(data-label);
+    display: block;
+    font-size: .82em;
+    color: var(--muted);
+  }
+}
+
+#payrollLookup {
+  width: min(34rem, 92vw);
+  max-height: 80vh;
+  overflow: auto;
+  padding: 1.25rem;
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: .75rem;
+}
+#payrollLookup::backdrop { background: rgb(15 35 48 / 40%); }
+#lookupRoster { overflow-wrap: anywhere; }
+#lookupClose { margin-top: 1rem; }
+.quick-enrollment-course-fields [hidden] { display: none; }

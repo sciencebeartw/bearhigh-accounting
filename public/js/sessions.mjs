@@ -147,6 +147,23 @@ export function effectiveSessionsForEvents(defaultSessionCount, events, sessionD
   };
 }
 
+// Determine membership at the start of this payroll month before applying this month's dates.
+export function monthlyPayrollMembership(events, month, sessions, count, initiallyActive) {
+  const ordered = events.slice().sort((a, b) =>
+    String(a.date || a.month || '').localeCompare(String(b.date || b.month || '')) ||
+    Number(a.sessionNo || 0) - Number(b.sessionNo || 0) ||
+    String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+  let active = initiallyActive && ordered[0]?.action !== '加入';
+  const current = [];
+  for (const event of ordered) {
+    const period = String(event.date || event.month || '').slice(0, 7);
+    if (period && period < month) active = event.action === '加入';
+    else if (!period || period === month) current.push(event.date && sessions.length ? { ...event, sessionNo: '' } : event);
+  }
+  const effective = effectiveSessionsForEvents(count, current, sessions, { initiallyActive: active });
+  return { effective, events: current };
+}
+
 export function buildSessionHeadcountRows(sessionDateRows = [], students = []) {
   const sessions = (sessionDateRows || [])
     .filter((session) => normalizeIsoDate(session.date))
@@ -193,7 +210,7 @@ export function buildSessionHeadcountRows(sessionDateRows = [], students = []) {
 function optionalHeadcount(value) {
   if (value === '' || value === null || value === undefined) return null;
   const parsed = Number(String(value).replace(/,/g, '').trim());
-  if (!Number.isFinite(parsed) || parsed < 0) return null;
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return null;
   return Math.round(parsed);
 }
 

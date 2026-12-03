@@ -25,3 +25,13 @@ test('舊退班的學期堂次依生效日在當月定位',()=>{
   const month=[{sessionNo:1,date:'2026-11-04'},{sessionNo:2,date:'2026-11-11'}];
   assert.deepEqual(resolveMembershipEventSession({source:'withdrawalRefund',date:'2026-11-11',sessionNo:'19'},month,2),{sessionNo:2,source:'date'});
 });
+
+import {monthlyPayrollMembership} from '../public/js/sessions.mjs';
+test('整期晚入班依日期計薪，當日退出；跨月延續在班狀態', () => {
+  const sessions = [5,12,19,26].map((day,i) => ({sessionNo:i+1,date:'2026-11-'+String(day).padStart(2,'0')}));
+  const active = events => monthlyPayrollMembership(events,'2026-11',sessions,4,true).effective.activeSessionNos;
+  assert.deepEqual(active([{action:'加入',date:'2026-11-12',sessionNo:1},{action:'退出',date:'2026-11-26'}]), [2,3]);
+  assert.deepEqual(active([{action:'加入',date:'2026-11-13'}]), [3,4]);
+  assert.deepEqual(active([{action:'加入',date:'2026-12-01'}]), []);
+  assert.deepEqual(active([{action:'加入',date:'2026-10-28'},{action:'退出',date:'2026-11-05'}]), []);
+});

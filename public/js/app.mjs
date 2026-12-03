@@ -31,12 +31,12 @@ import {
   applySessionAttendanceVerification,
   attendanceVerificationErrors,
   buildSessionHeadcountRows,
-  effectiveSessionsForEvents,
+  monthlyPayrollMembership,
   normalizeIsoDate,
   parseCourseSessionDates,
   sessionDatesToText,
   validateSessionDatePlan
-} from './sessions.mjs?v=20261202_payroll_hours';
+} from './sessions.mjs?v=20261203_review_flow';
 import { mergeCleanTeacherRows } from './clean-teacher-rows.mjs';
 import {
   buildReceivableReallocation,
@@ -1841,6 +1841,8 @@ function quickEnrollmentCourseDraft() {
     draft.set(courseId, {
       selected: Boolean(card.querySelector('input[name="courseIds"]')?.checked),
       tuitionAmount: card.querySelector('[data-quick-tuition]')?.value || '',
+      billableSessions: card.querySelector('[data-entry-count]').value,
+      entryUnitPrice: card.querySelector('[data-entry-rate]').value,
       firstClassDate: card.querySelector('[data-quick-first-class]')?.value || ''
     });
   }
@@ -1863,8 +1865,8 @@ function renderQuickEnrollmentCourseCards(courses, draft = new Map()) {
     const saved = draft.get(course.id) || {};
     const alreadyEnrolled = activeCourseIds.has(course.id);
     const selected = Boolean(saved.selected) && !alreadyEnrolled;
-    const tuitionAmount = saved.tuitionAmount || course.defaultTuition || 21600;
-    const firstClassDate = saved.firstClassDate || course.firstSessionDate || '';
+    const tuitionAmount = saved.tuitionAmount ?? (examPricingCourse(course) ? '' : course.defaultTuition || 21600);
+    const firstClassDate = saved.firstClassDate || '';
     return `
       <article class="quick-enrollment-course-card${selected ? ' is-selected' : ''}${alreadyEnrolled ? ' is-disabled' : ''}" data-quick-course-id="${escapeHtml(course.id)}">
         <label class="quick-enrollment-course-check">
@@ -1875,8 +1877,10 @@ function renderQuickEnrollmentCourseCards(courses, draft = new Map()) {
           </span>
         </label>
         <div class="quick-enrollment-course-fields">
-          <label><span>這科實際收入</span><input data-quick-tuition inputmode="numeric" value="${escapeHtml(tuitionAmount)}"${alreadyEnrolled ? ' disabled' : ''}></label>
-          <label><span>學生第一堂</span><input data-quick-first-class type="date" value="${escapeHtml(firstClassDate)}"${alreadyEnrolled ? ' disabled' : ''}></label>
+          <label data-full-price><span>這科分攤學費</span><output data-computed-price></output><input data-quick-tuition inputmode="numeric" value="${escapeHtml(tuitionAmount)}"${alreadyEnrolled ? ' disabled' : ''}></label>
+          <label data-session-price hidden><span>剩餘收費堂數</span><input data-entry-count type="number" min="1" step="1" value="${escapeHtml(saved.billableSessions || '')}"></label>
+          <label data-session-price hidden><span>每堂收費（可改例外）</span><input data-entry-rate type="number" min="1" step="1" value="${escapeHtml(saved.entryUnitPrice ?? 1000)}"></label>
+          <label><span>學生實際進班日（當堂起計薪）</span><input data-quick-first-class type="date" value="${escapeHtml(firstClassDate)}"${alreadyEnrolled ? ' disabled' : ''}></label>
         </div>
       </article>`;
   }).join('') : '<div class="notice-line warning">這個年級尚無課程主檔，請先到「課程與名單」建立課程。</div>';
@@ -1887,33 +1891,26 @@ function quickEnrollmentCourseRowsFromForm() {
   return Array.from(elements.quickEnrollmentCourses?.querySelectorAll('input[name="courseIds"]:checked') || []).map((input) => {
     const card = input.closest('[data-quick-course-id]');
     const course = courses.get(input.value);
+    const perSession = elements.quickEnrollmentPricingMode.value === 'per_session';
+    const billableSessions = Number(card.querySelector('[data-entry-count]').value);
+    const entryUnitPrice = Number(card.querySelector('[data-entry-rate]').value);
     return {
+      ...(perSession ? {billableSessions, entryUnitPrice} : {}),
       courseId: input.value,
       courseName: course?.courseName || input.value,
       course,
-      tuitionAmount: card?.querySelector('[data-quick-tuition]')?.value || '',
+      tuitionAmount: perSession ? billableSessions * entryUnitPrice : card.querySelector('[data-quick-tuition]').value,
       firstClassDate: card?.querySelector('[data-quick-first-class]')?.value || ''
     };
   });
 }
 
 function applyQuickEnrollmentGeneralPackage() {
-  const rows = quickEnrollmentCourseRowsFromForm();
-  if (!rows.length) {
-    renderQuickEnrollmentPreview();
-    return;
-  }
-  const allocation = calculateTuitionAllocation({
-    pricingVersion: 'current_21600_24',
-    courses: rows.map((row) => row.courseId)
-  });
-  const amountByCourse = new Map(allocation.rows.map((row) => [row.courseId, row.revenueAmount]));
-  for (const row of rows) {
-    const card = elements.quickEnrollmentCourses.querySelector(`[data-quick-course-id="${CSS.escape(row.courseId)}"]`);
-    const input = card?.querySelector('[data-quick-tuition]');
-    if (input) input.value = amountByCourse.get(row.courseId) || '';
-  }
   renderQuickEnrollmentPreview();
+}
+
+function examPricingCourse(course) {
+  return /學測|分科/.test([course?.courseName, course?.term, course?.sourceGroup].filter(Boolean).join(' '));
 }
 
 function sameCourseSet(left, right) {
@@ -1950,10 +1947,15 @@ function enrollmentPricing(rows) {
   const live = state.receivables.filter(r => studentId && r.studentId === studentId && !r.withdrawal && r.status !== 'void' && !r.archived);
   if (rows.some(row => live.some(r => r.courseId === row.courseId))) throw Error('本次科目已有應收；請先查原收款與首堂，避免重複收費。');
   const rule = state.termPrices.find(p => 'price:'+p.id === mode);
-  const prior = mode === 'manual' ? [] : live.filter(r => {
+  if (mode === 'general_current' && rows.some(r => examPricingCourse(r.course))) {
+    throw Error('學測、分科依當期定價。請在「學費分攤方式」選這期方案；沒有合報優惠時選「按各科定價／人工確認」。');
+  }
+  if (mode === 'per_session' && rows.some(r => !Number.isSafeInteger(r.billableSessions) || r.billableSessions < 1 ||
+      !Number.isSafeInteger(r.entryUnitPrice) || r.entryUnitPrice < 1)) throw Error('請逐科填剩餘收費堂數與每堂金額。');
+  const prior = ['manual','per_session'].includes(mode) ? [] : live.filter(r => {
     const c = manualCoursesById().get(r.courseId);
     const enrollment = state.manualCourseEnrollments.find(e => e.id === r.enrollmentId);
-    return c && !c.archived && (rule || !r.termPriceId) && terms.has(c.term) && !['archived','withdrawn'].includes(enrollment?.status) &&
+    return c && !c.archived && r.pricingMode !== 'per_session' && (rule || (!r.termPriceId && r.pricingMode !== 'manual' && !examPricingCourse(c))) && terms.has(c.term) && !['archived','withdrawn'].includes(enrollment?.status) &&
       (rule ? rule.courseIds.includes(c.id) : rows.some(row => row.course.cohort===c.cohort && /暑期/.test(c.sourceGroup||'')===/暑期/.test(row.course.sourceGroup||'')));
   });
   const groups = new Set(prior.map(r => r.enrollmentPackageId).filter(Boolean));
@@ -1966,10 +1968,12 @@ function enrollmentPricing(rows) {
   if (rule) {
     if (terms.size!==1 || !terms.has(rule.term) || !sameCourseSet(ids,rule.courseIds)) throw Error('已報與新選的課程必須符合這個學期的套餐組合。');
     total=rule.total;
-  } else if (mode==='general_current' && prior.length) {
-    if (terms.size!==1 || ids.length>4) throw Error('一般加科請選同學期、一至四科；其他組合請選對應套餐。');
+  } else if (mode==='general_current') {
+    const firstCourse = rows[0]?.course;
+    const sameGroup = rows.every(({course}) => course.cohort === firstCourse.cohort && /暑期/.test(course.sourceGroup || '') === /暑期/.test(firstCourse.sourceGroup || ''));
+    if (!sameGroup || terms.size !== 1 || ids.length > 4) throw Error('一般合報請選同屆、同一期的一至四科；其他組合請選對應套餐。');
     const totals=PRICING_RULES.versions.current_21600_24.packages;
-    if (prior.reduce((s,r)=>s+r.amount,0)!==totals[prior.length]) throw Error('原科含特殊折扣；請核對原單並設定對應課程的套餐總價。');
+    if (prior.length && prior.reduce((s,r)=>s+Number(r.amount),0)!==totals[prior.length]) throw Error('原科含特殊折扣；請核對原單並設定對應課程的套餐總價。');
     total=totals[ids.length];
   }
   if (total!==undefined) {
@@ -1985,13 +1989,23 @@ function renderPackageImpact(rows) {
   const box=document.querySelector('#packageImpact');
   const submit=elements.quickEnrollmentForm.querySelector('[type=submit]');
   box.textContent='';submit.disabled=false;
+  const mode = elements.quickEnrollmentPricingMode.value;
+  for (const label of elements.quickEnrollmentCourses.querySelectorAll('[data-session-price]')) label.hidden = mode !== 'per_session';
+  for (const input of elements.quickEnrollmentCourses.querySelectorAll('[data-quick-tuition]')) {
+    input.closest('label').hidden = mode === 'per_session';
+    input.hidden = mode !== 'manual';
+    const computed = input.parentElement.querySelector('output');
+    computed.hidden = mode === 'manual';
+    computed.textContent = '—';
+  }
   if (!rows.length) return null;
   try {
     const plan=enrollmentPricing(rows);
-    if (plan.prior.length || plan.rule) {
+    if (plan.prior.length || plan.rule || elements.quickEnrollmentPricingMode.value === 'general_current') {
       for (const row of rows) {
         const target=plan.targets.get(row.courseId);
-        elements.quickEnrollmentCourses.querySelector('[data-quick-course-id="'+CSS.escape(row.courseId)+'"] [data-quick-tuition]').value=target;
+        const amountInput=elements.quickEnrollmentCourses.querySelector('[data-quick-course-id="'+CSS.escape(row.courseId)+'"] [data-quick-tuition]');
+        amountInput.parentElement.querySelector('output').textContent=formatMoney(target)+' 元';
         row.tuitionAmount=target;
       }
       const names=manualCoursesById();
@@ -2202,6 +2216,7 @@ function renderCleanPayrollLedger() {
   elements.cleanPayrollTeacher.innerHTML = '<option value="">全部老師</option>' +
     teachers.map((teacher) => `<option value="${escapeHtml(teacher)}">${escapeHtml(teacher)}</option>`).join('');
   elements.cleanPayrollTeacher.value = teachers.includes(selected) ? selected : '';
+  document.querySelector('#openLegacyPayroll').hidden = Boolean(elements.cleanPayrollTeacher.value);
   const visibleRows = rows.filter((row) => !elements.cleanPayrollTeacher.value || row.teacherName === elements.cleanPayrollTeacher.value);
   const visibleTeacherCount = new Set(visibleRows.map((row) => row.teacherName).filter(Boolean)).size;
   elements.cleanPayrollSummary.innerHTML = [
@@ -2209,7 +2224,7 @@ function renderCleanPayrollLedger() {
     summaryCell('課程列', visibleRows.length),
     summaryCell('堂數', visibleRows.reduce((sum, row) => sum + parseNumber(row.sessionCount || row.hours), 0)),
     summaryCell('薪資小計', visibleRows.reduce((sum, row) => sum + parseNumber(row.total), 0))
-  ].join('') + (!rows.length ? '<div class="notice-line">這個月還沒有已排堂次的班級。可從「補堂次／詳細計算」新增本月上課日期。</div>' : '');
+  ].join('') + (!rows.length ? '<div class="notice-line">這個月還沒有已排堂次的班級。可從「全部老師的詳細工具」新增本月上課日期。</div>' : '');
   elements.cleanPayrollRows.innerHTML = visibleRows.length
     ? visibleRows.map((row) => `
       <tr>
@@ -2217,7 +2232,7 @@ function renderCleanPayrollLedger() {
         <td><div class="payroll-class-action">
           <strong>${escapeHtml(row.printCourseName || row.courseName || row.className || '')}</strong>
           ${!isSnapshot && row.rosterKey && state.courseSessionPlans[payrollSessionPlanKey(row.rosterKey, month)]?.sessions?.length
-            ? `<button type="button" class="ghost" data-review-ledger-class="${escapeHtml(row.rosterKey)}">處理核對</button>` : ''}
+            ? `<button type="button" class="primary" data-pending="${row.calendarChecked && row.verifiedSessionCount === row.sessionCount ? 'false' : 'true'}" data-review-ledger-class="${escapeHtml(row.rosterKey)}">${row.calendarChecked && row.verifiedSessionCount === row.sessionCount ? '已核對・查看' : '處理核對'}</button>` : ''}
         </div></td>
         <td class="money">${formatMoney(row.sessionCount || row.hours || 0)}</td>
         <td>${escapeHtml(row.headcountText || row.peopleText || row.studentCount || '')}</td>
@@ -2487,6 +2502,7 @@ function eventMatchesCourseName(event, courseName) {
 }
 
 function eventMatchesRosterBlock(event, block) {
+  if (event?.rosterKey && block?.key) return event.rosterKey === block.key;
   if (event?.courseId && block?.courseId) return event.courseId === block.courseId;
   return eventMatchesCourseName(event, block?.title || '');
 }
@@ -3693,6 +3709,8 @@ function getTeacherRosterBlocks() {
         return {
           row: index + 1,
           initiallyActive: !!enrollment,
+          firstClassDate: enrollment?.firstClassDate || enrollment?.startDate || '',
+          endDate: enrollment?.endDate || '',
           fields: {
             '學生ID': studentId,
             '姓名': studentName(student) || enrollment?.studentName || '',
@@ -3792,7 +3810,7 @@ function payrollSessionPlanErrors() {
   return validateSessionDatePlan(currentPayrollSessionRows(), elements.payrollCalcSessions.value);
 }
 
-function updatePayrollSessionSummary() {
+function updatePayrollSessionSummary(editedRow = null) {
   const key = selectedPayrollSessionPlanKey();
   const sessions = currentPayrollSessionRows();
   const expectedSessions = Math.max(0, Math.round(parseNumber(elements.payrollCalcSessions.value)));
@@ -3825,7 +3843,18 @@ function updatePayrollSessionSummary() {
   const countWarning = expectedSessions && sessions.length !== expectedSessions ? `，與本月堂數 ${expectedSessions} 不同` : '';
   const calendarStatus = elements.payrollCalendarChecked?.checked ? '行事曆已核對' : '行事曆待核對';
   elements.payrollSessionSummary.textContent = `已輸入 ${formatMoney(sessions.length)} 堂：${firstDate} 到 ${lastDate}${countWarning}；點名 ${formatMoney(verifiedCount)}/${formatMoney(sessions.length)} 堂完成；${calendarStatus}`;
-  renderPayrollSessionHeadcountPreview();
+  if (editedRow) {
+    const row = reviewRows.find((item) => item.sessionNo === Number(editedRow.dataset.sessionNo));
+    if (row) {
+      editedRow.classList.toggle('attendance-row-error', Boolean(row.verificationError));
+      const difference = editedRow.querySelector('.attendance-difference');
+      difference.classList.toggle('has-difference', row.isOverride);
+      difference.textContent = attendanceDifferenceText(row);
+      editedRow.querySelector('.attendance-note-input').placeholder = row.isOverride ? '請填差異原因' : '一致可留空';
+    }
+  } else {
+    renderPayrollSessionHeadcountPreview();
+  }
 }
 
 function syncPayrollSessionPlanEditor(force = false) {
@@ -3839,6 +3868,7 @@ function syncPayrollSessionPlanEditor(force = false) {
   payrollSessionVerificationDraft = Object.fromEntries((plan?.sessions || []).map((session) => [
     payrollSessionDraftKey(session),
     {
+      ...(session.termSessionNo ? {termSessionNo:session.termSessionNo} : {}),
       courseTitle: session.courseTitle || '',
       hours: session.hours ?? null,
       verifiedHeadcount: session.verifiedHeadcount ?? '',
@@ -3848,36 +3878,6 @@ function syncPayrollSessionPlanEditor(force = false) {
   elements.payrollSessionDates.value = plan ? sessionDatesToText(plan.sessions || []) : '';
   if (elements.payrollCalendarChecked) elements.payrollCalendarChecked.checked = plan?.calendarChecked === true;
   updatePayrollSessionSummary();
-}
-
-function payrollEventsForStudent(studentNameValue, courseName, month, studentId = '', courseId = '') {
-  return state.membershipEvents
-    .filter((event) => {
-      const sameStudent = studentId
-        ? event.studentId === studentId || (!event.studentId && event.studentName === studentNameValue)
-        : event.studentName === studentNameValue && !event.studentId;
-      const eventPeriod = String(event.date || event.month || '');
-      const sameMonth = !month || !eventPeriod || eventPeriod <= `${month}-31`;
-      const sameCourse = event.courseId && courseId
-        ? event.courseId === courseId
-        : eventMatchesCourseName(event, courseName);
-      return sameStudent && sameMonth && sameCourse;
-    })
-    .sort((a, b) => `${a.date}-${a.sessionNo}`.localeCompare(`${b.date}-${b.sessionNo}`));
-}
-
-function payrollEventsForStudentName(studentNameValue, courseName, month, courseId = '') {
-  return state.membershipEvents
-    .filter((event) => {
-      const sameStudent = event.studentName === studentNameValue;
-      const eventPeriod = String(event.date || event.month || '');
-      const sameMonth = !month || !eventPeriod || eventPeriod <= `${month}-31`;
-      const sameCourse = event.courseId && courseId
-        ? event.courseId === courseId
-        : eventMatchesCourseName(event, courseName);
-      return sameStudent && sameMonth && sameCourse;
-    })
-    .sort((a, b) => `${a.date}-${a.sessionNo}`.localeCompare(`${b.date}-${b.sessionNo}`));
 }
 
 function buildPayrollPreview() {
@@ -3892,24 +3892,12 @@ function buildPayrollPreview() {
   const adjustment = parseNumber(elements.payrollCalcAdjustment.value);
   const note = elements.payrollCalcNote.value.trim();
   const courseName = block.title || '';
-  const rows = (block.rows || []).map((row) => {
+  const rows = payrollRosterRows(block).map((row) => {
     const fields = row.fields || {};
     const name = fields['姓名'] || '';
     const singleRevenue = parseNumber(fields['單堂']);
-    const explicitStudentId = fields['學生ID'] || '';
-    const candidates = explicitStudentId ? [] : payrollStudentCandidates(name, courseName);
-    const isAmbiguousStudent = !explicitStudentId && candidates.length > 1;
-    const studentId = explicitStudentId || (candidates.length === 1 ? candidates[0].id : '');
-    const rawEvents = isAmbiguousStudent
-      ? payrollEventsForStudentName(name, courseName, month, block.courseId || '')
-      : payrollEventsForStudent(name, courseName, month, studentId, block.courseId || '');
-    const events = isAmbiguousStudent ? [] : rawEvents;
-    const movementEvents = events.filter((event) => String(event.date || event.month || '').startsWith(month));
-    const effective = effectiveSessionsForEvents(sessionCount, events, sessionRows, {
-      initiallyActive: row.initiallyActive !== false && fields['初始在班'] !== false
-    });
-    const riskNote = isAmbiguousStudent && rawEvents.length ? '同名風險，異動未自動套用' : '';
-    const eventNote = [effective.note, riskNote].filter(Boolean).join('；');
+    const membership = payrollSettlementStudentState(row, block, month, sessionRows, sessionCount);
+    const { effective, note: eventNote, events: movementEvents } = membership;
     const revenue = Math.round(singleRevenue * effective.sessions);
     return {
       studentName: name,
@@ -4364,21 +4352,39 @@ function payrollSettlementSessionRows(block, month) {
   return (plan?.sessions || []).slice().sort((a, b) => Number(a.sessionNo || 0) - Number(b.sessionNo || 0));
 }
 
-function payrollSettlementStudentState(row, block, month, sessions) {
+function payrollRosterRows(block) {
+  const rows = [...(block.rows || [])];
+  for (const event of state.membershipEvents) {
+    if (event.action !== '加入' || !event.studentName ||
+        !(event.rosterKey ? event.rosterKey === block.key : event.courseId && event.courseId === block.courseId)) continue;
+    if (rows.some(({fields}) => (event.studentId && fields?.['學生ID'])
+      ? event.studentId === fields['學生ID'] : fields?.['姓名'] === event.studentName)) continue;
+    if (!event.studentId && payrollStudentCandidates(event.studentName, block.title).length > 1) continue;
+    rows.push({initiallyActive:false, fields:{'姓名':event.studentName, '學生ID':event.studentId || ''}});
+  }
+  return rows;
+}
+
+function payrollSettlementStudentState(row, block, month, sessions, count = sessions.length) {
   const fields = row.fields || {};
   const name = fields['姓名'] || '';
-  const explicitStudentId = fields['學生ID'] || '';
-  const candidates = explicitStudentId ? [] : payrollStudentCandidates(name, block.title || '');
-  const isAmbiguousStudent = !explicitStudentId && candidates.length > 1;
-  const studentId = explicitStudentId || (candidates.length === 1 ? candidates[0].id : '');
-  const rawEvents = isAmbiguousStudent
-    ? payrollEventsForStudentName(name, block.title || '', month, block.courseId || '')
-    : payrollEventsForStudent(name, block.title || '', month, studentId, block.courseId || '');
-  const events = isAmbiguousStudent ? [] : rawEvents;
-  const movementEvents = events.filter((event) => String(event.date || event.month || '').startsWith(month));
-  const effective = effectiveSessionsForEvents(sessions.length, events, sessions, {
-    initiallyActive: row.initiallyActive !== false && fields['初始在班'] !== false
+  const explicitId = fields['學生ID'] || '';
+  const candidates = explicitId ? [] : payrollStudentCandidates(name, block.title || '');
+  const isAmbiguousStudent = !explicitId && candidates.length > 1;
+  const id = explicitId || candidates[0]?.id;
+  const rawEvents = state.membershipEvents.filter((event) => {
+    const studentMatches = id && event.studentId && !isAmbiguousStudent
+      ? event.studentId === id : event.studentName === name;
+    return studentMatches && eventMatchesRosterBlock(event, block);
   });
+  const history = isAmbiguousStudent ? [] : rawEvents.slice();
+  for (const [date, action] of [[row.firstClassDate, '加入'], [row.endDate, '退出']]) {
+    if (date && !history.some((event) => event.action === action && event.date === date)) {
+      history.push({ date, action });
+    }
+  }
+  const { effective, events: movementEvents } = monthlyPayrollMembership(history, month, sessions, count,
+    row.initiallyActive !== false && fields['初始在班'] !== false);
   return {
     name,
     school: fields['學校'] || '',
@@ -4395,7 +4401,7 @@ function payrollSettlementStudentState(row, block, month, sessions) {
 
 function payrollHeadcountRowsForBlock(block, month, sessions) {
   if (!block || !sessions.length) return [];
-  const students = (block.rows || [])
+  const students = payrollRosterRows(block)
     .map((row) => payrollSettlementStudentState(row, block, month, sessions))
     .filter((student) => student.name);
   return buildSessionHeadcountRows(sessions, students);
@@ -4417,6 +4423,12 @@ function updatePayrollRuleSummary() {
   elements.payrollRuleSummary.innerHTML = `<strong>${escapeHtml(payrollSettlementTeacherName(block))}</strong>｜${escapeHtml(method.label)}。單班試算與月底結算使用同一套規則。`;
 }
 
+function attendanceDifferenceText(row) {
+  if (row.difference === null) return '待核對';
+  if (row.difference === 0) return '一致';
+  return (row.difference > 0 ? '+' : '') + formatMoney(row.difference);
+}
+
 function renderPayrollSessionHeadcountPreview() {
   if (!elements.payrollSessionHeadcount) return;
   updatePayrollRuleSummary();
@@ -4427,31 +4439,64 @@ function renderPayrollSessionHeadcountPreview() {
     return;
   }
   const rows = payrollAttendanceReviewRows(block, sessions);
-  const verifiedCount = rows.filter((row) => row.isVerified && !row.verificationError).length;
   elements.payrollSessionHeadcount.innerHTML = `
     <div class="attendance-review-toolbar">
-      <p class="muted">點名核對完成 ${formatMoney(verifiedCount)} / ${formatMoney(rows.length)} 堂。系統人數不同時必須填原因。</p>
-      <button class="ghost small" id="payrollApplyCalculatedHeadcounts" type="button">全部帶入系統推算人數</button>
+      <p class="muted">逐堂填紙本點名人數。和系統人數不同時，請在同一列寫原因。</p>
+      <button class="ghost small" id="payrollApplyCalculatedHeadcounts" type="button">空白堂次皆與紙本相符，帶入人數</button>
     </div>
     <div class="table-wrap embedded-table">
       <table>
-        <thead><tr><th>堂次</th><th>日期</th><th>行事曆備註</th><th>系統推算</th><th>點名確認</th><th>差異</th><th>差異原因</th><th>本堂加入</th><th>本堂退出（本堂不計）</th></tr></thead>
+        <thead><tr><th>堂次</th><th>日期</th><th>時數</th><th>行事曆備註</th><th>系統推算</th><th>紙本點名</th><th>差異</th><th>差異原因</th><th>本堂加入</th><th>本堂退出（本堂不計）</th></tr></thead>
         <tbody>${rows.map((row) => `
-          <tr class="${row.verificationError ? 'attendance-row-error' : ''}">
-            <td>第 ${formatMoney(row.sessionNo)} 堂</td>
-            <td>${escapeHtml(row.date)}</td>
-            <td>${escapeHtml(row.status || '一般上課')}</td>
-            <td class="money">${formatMoney(row.calculatedHeadcount)}</td>
-            <td><input class="attendance-headcount-input" data-payroll-verified-headcount="${escapeHtml(row.sessionNo)}" type="number" min="0" step="1" inputmode="numeric" value="${row.verifiedHeadcount === null ? '' : escapeHtml(row.verifiedHeadcount)}" aria-label="第 ${escapeHtml(row.sessionNo)} 堂點名確認人數"></td>
-            <td class="attendance-difference ${row.isOverride ? 'has-difference' : ''}">${row.difference === null ? '待核對' : (row.difference === 0 ? '一致' : `${row.difference > 0 ? '+' : ''}${formatMoney(row.difference)}`)}</td>
-            <td><input class="attendance-note-input" data-payroll-verification-note="${escapeHtml(row.sessionNo)}" autocomplete="off" value="${escapeHtml(row.verificationNote)}" placeholder="${row.isOverride ? '必填：例如點名單實到' : '一致可留空'}" aria-label="第 ${escapeHtml(row.sessionNo)} 堂人數差異原因"></td>
-            <td>${escapeHtml(row.joinedNames.join('、') || '—')}</td>
-            <td>${escapeHtml(row.withdrawnNames.join('、') || '—')}</td>
+          <tr data-session-no="${row.sessionNo}" class="${row.verificationError ? 'attendance-row-error' : ''}">
+            <td data-label="堂次">第 ${formatMoney(row.sessionNo)} 堂</td>
+            <td data-label="上課日期">${escapeHtml(row.date)}</td>
+            <td data-label="時數">${draftSessionHours(elements.payrollCalcMonth.value, row, block, payrollSettlementTeacherName(block), payrollPrintCourseName(block)).hours ?? '待核'}</td>
+            <td data-label="行事曆備註">${escapeHtml(row.status || '一般上課')}</td>
+            <td data-label="系統推算" class="money">${formatMoney(row.calculatedHeadcount)} <button type="button" class="ghost small" data-lookup-session="${row.sessionNo}">查名單與異動</button></td>
+            <td data-label="紙本點名"><input class="attendance-headcount-input" data-payroll-verified-headcount="${escapeHtml(row.sessionNo)}" type="number" min="0" step="1" inputmode="numeric" value="${row.verifiedHeadcount === null ? '' : escapeHtml(row.verifiedHeadcount)}" aria-label="第 ${escapeHtml(row.sessionNo)} 堂點名確認人數"></td>
+            <td data-label="差異" class="attendance-difference ${row.isOverride ? 'has-difference' : ''}">${attendanceDifferenceText(row)}</td>
+            <td data-label="差異原因"><input class="attendance-note-input" data-payroll-verification-note="${escapeHtml(row.sessionNo)}" autocomplete="off" value="${escapeHtml(row.verificationNote)}" placeholder="${row.isOverride ? '必填：例如點名單實到' : '一致可留空'}" aria-label="第 ${escapeHtml(row.sessionNo)} 堂人數差異原因"></td>
+            <td data-label="本堂加入">${escapeHtml(row.joinedNames.join('、') || '—')}</td>
+            <td data-label="本堂退出">${escapeHtml(row.withdrawnNames.join('、') || '—')}</td>
           </tr>
         `).join('')}</tbody>
       </table>
     </div>`;
 }
+
+elements.payrollSessionHeadcount.addEventListener('click', event => {
+  const button = event.target.closest('[data-lookup-session]');
+  if (!button) return;
+  const block = selectedPayrollRosterBlock();
+  const row = payrollAttendanceReviewRows(block).find(item => item.sessionNo === Number(button.dataset.lookupSession));
+  if (!row) return;
+  const dialog = document.querySelector('#payrollLookup');
+  document.querySelector('#lookupTitle').textContent = payrollPrintCourseName(block) + '｜' + row.date + ' 第 ' + row.sessionNo + ' 堂';
+  document.querySelector('#lookupRoster').textContent = '帳上 ' + row.calculatedHeadcount + ' 人　' + row.activeNames.join('、');
+  const input = document.querySelector('#payrollLookupStudent');
+  input.value = '';
+  const result = document.querySelector('#lookupResult');
+  result.replaceChildren();
+  input.oninput = () => {
+    const name = input.value.trim();
+    result.replaceChildren();
+    if (!name) return;
+    const lines = [row.activeNames.includes(name) ? '本堂帳上名單有此姓名。' : '本堂帳上名單未列此姓名。'];
+    const events = state.membershipEvents.filter(e => e.studentName === name);
+    const enrollments = state.manualCourseEnrollments.filter(e => e.studentName === name);
+    if (new Set([...events, ...enrollments].map(e => e.studentId).filter(Boolean)).size > 1) lines.push('帳上有同名學生，請核對班級與身分。');
+    for (const e of enrollments) lines.push([e.courseName, '入班', e.firstClassDate || e.startDate || '未填日期', e.endDate && ('退班 ' + e.endDate)].filter(Boolean).join(' '));
+    for (const e of events.slice().sort((a,b) => String(b.date || b.month || '').localeCompare(String(a.date || a.month || '')))) {
+      lines.push([e.date || e.month, !e.date && e.sessionNo ? '第 ' + e.sessionNo + ' 堂' : '', e.courseName, e.action, e.note].filter(Boolean).join(' '));
+    }
+    if (!events.length && !enrollments.length) lines.push('帳上查無此姓名的選課、進班或退班紀錄。');
+    for (const line of lines) { const p = document.createElement('p'); p.textContent = line; result.append(p); }
+  };
+  dialog.showModal();
+  input.focus();
+});
+document.querySelector('#lookupClose').addEventListener('click', () => document.querySelector('#payrollLookup').close());
 
 function compactHeadcountText(details) {
   const counts = details.map((detail) => detail.headcount);
@@ -4498,7 +4543,7 @@ function buildPayrollSettlementClass(block, settings) {
   };
   if (!sessions.length) return base;
 
-  const students = (block.rows || [])
+  const students = payrollRosterRows(block)
     .map((row) => payrollSettlementStudentState(row, block, settings.month, sessions))
     .filter((student) => student.name);
   const skippedEventCount = students.reduce((sum, student) => sum + student.skippedEventCount, 0);
@@ -4514,6 +4559,7 @@ function buildPayrollSettlementClass(block, settings) {
       sessionNo,
       date: session.date || '',
       sessionStatus: session.status || '',
+      ...(session.termSessionNo ? {termSessionNo:session.termSessionNo} : {}),
       courseTitle: session.courseTitle || '',
       ...draftSessionHours(settings.month,session,block,teacherName,base.printCourseName),
       headcount,
@@ -5077,12 +5123,13 @@ async function addMembershipEvent(data) {
     createdAt: new Date().toISOString(),
     ...data
   };
-  state.membershipEvents.push(record);
-  renderAll();
   try {
     await saveCloudRecord('membershipEvents', record);
+    state.membershipEvents.push(record);
+    renderAll();
   } catch (error) {
     setCloudStatus(`雲端寫入失敗：${error.code || error.message}`);
+    return null;
   }
   return record;
 }
@@ -5461,7 +5508,8 @@ function withdrawalCourseGroup(receivable) {
   if (!receivables.some((row) => row.id === receivable.id)) receivables.push(receivable);
   const remainingReceivables = receivables.filter((row) => row.id !== receivable.id);
   const recordedTotal = receivables.reduce((sum, row) => sum + parseNumber(row.amount), 0);
-  const packageRule = matchingPackageRule(receivables.length, recordedTotal);
+  const hasExamCourse = receivables.some(r => examPricingCourse(manualCoursesById().get(r.courseId) || r));
+  const packageRule = hasExamCourse || receivable.termPriceId ? null : matchingPackageRule(receivables.length, recordedTotal);
   const priceFamily = packageRule?.label.startsWith('新制')
     ? '新制'
     : (packageRule?.label.startsWith('舊制') ? '舊制' : '');
@@ -5490,7 +5538,9 @@ function refundPlan() {
     : null;
   // Payroll sessionNo restarts each month. Only a term-wide ordinal may determine tuition.
   const matchedSessionNo = Math.max(0, Math.round(parseNumber(matchedSession?.termSessionNo)));
-  const withdrawSessionNo = manualWithdrawSessionNo || matchedSessionNo || (sessionsTakenInputProvided ? manualSessionsTaken + 1 : 0);
+  const firstClass = group.targetEnrollment?.firstClassDate || group.targetEnrollment?.startDate;
+  const laterEntry = receivable.pricingMode === 'per_session' || (firstClass && firstClass !== group.targetCourse?.firstSessionDate);
+  const withdrawSessionNo = manualWithdrawSessionNo || matchedSessionNo || (sessionsTakenInputProvided && !laterEntry ? manualSessionsTaken + 1 : 0);
   const sessionsTaken = sessionsTakenInputProvided ? manualSessionsTaken : Math.max(0, withdrawSessionNo - 1);
   const listPricePerSession = Math.max(0, parseNumber(data.listPricePerSession)) || Math.round(parseNumber(group.targetCourse?.refundUnitPrice)) || 1000;
   const remainingInputProvided = String(data.remainingTuitionAmount || '').trim() !== '';
@@ -5513,10 +5563,10 @@ function refundPlan() {
   );
   const remainingAllocations = !remainingInputProvided && group.remainingRule?.allocations ? group.remainingReceivables.map(row=>({row,amount:group.remainingRule.allocations[row.courseId]})) : distributeRemainingTuition(remainingTuition, group.remainingReceivables);
   const missingDate = !data.date;
-  const needsSessionCount = !sessionsTakenInputProvided && !withdrawSessionNo;
-  const sessionCountMismatch = sessionsTakenInputProvided && manualWithdrawSessionNo > 0 && manualSessionsTaken !== manualWithdrawSessionNo - 1;
+  const needsSessionCount = !sessionsTakenInputProvided && (!withdrawSessionNo || laterEntry);
+  const sessionCountMismatch = !laterEntry && sessionsTakenInputProvided && manualWithdrawSessionNo > 0 && manualSessionsTaken !== manualWithdrawSessionNo - 1;
   const sessionPlanMismatch = manualWithdrawSessionNo > 0 && matchedSessionNo > 0 && manualWithdrawSessionNo !== matchedSessionNo;
-  const exceedsCourseSessions = sessionsTaken > totalSessions || withdrawSessionNo > totalSessions + 1;
+  const exceedsCourseSessions = sessionsTaken > Math.min(totalSessions, receivable.billableSessions || totalSessions) || withdrawSessionNo > totalSessions + 1;
   const needsRefundMethodReview = calculation.refundAmount > 0 && data.method === '無退費';
   const accepted = data.refundStage === 'accepted';
   const invalidTracking = calculation.refundAmount>0 && (!data.receivedDate || data.receivedDate>todayIso() || (!accepted && (!data.remittedDate || data.remittedDate<data.receivedDate || data.remittedDate>todayIso())));
@@ -5728,7 +5778,7 @@ function renderRefundPreview() {
     ${plan.invalidTracking ? '<div class="notice-line warning">請確認受理日；已退款案件需填實際退款日。</div>' : ''}
     ${plan.hasPendingRefund ? '<div class="notice-line warning">此學生已有待處理退款，請先核對退款追蹤。</div>' : ''}
     ${plan.missingDate ? '<div class="notice-line warning">請填退班生效日；這一天是第一堂不再計入老師薪資人數的日期。</div>' : ''}
-    ${plan.needsSessionCount ? '<div class="notice-line warning">目前沒有可對應的堂次日期。請填「從第幾堂開始不計」或「已上堂數」。</div>' : ''}
+    ${plan.needsSessionCount ? '<div class="notice-line warning">請依該生實際進班日與點名單，填寫退班前的「已上堂數」。</div>' : ''}
     ${plan.sessionCountMismatch ? '<div class="notice-line warning">「已上堂數」應等於「退班堂次 − 1」，請核對兩個欄位。</div>' : ''}
     ${plan.sessionPlanMismatch ? `<div class="notice-line warning">這個日期在已存堂次中對應第 ${formatMoney(plan.matchedSessionNo)} 堂，和手填的第 ${formatMoney(plan.withdrawSessionNo)} 堂不同，請核對。</div>` : ''}
     ${plan.exceedsCourseSessions ? '<div class="notice-line warning">退班堂次或已上堂數超過課程總堂數，請核對。</div>' : ''}
@@ -6001,6 +6051,7 @@ function renderAll() {
 
 function setActiveTab(tabName) {
   document.querySelector('[data-panel="payroll"]').classList.remove('single-class-review');
+  document.querySelector('#reviewDateEditor').open = tabName === 'payroll';
   if (tabName === 'teacher-payroll-ledger') renderCleanPayrollLedger();
   elements.tabs.forEach((tab) => tab.classList.toggle('is-active', tab.dataset.tab === tabName));
   elements.panels.forEach((panel) => panel.classList.toggle('is-active', panel.dataset.panel === tabName));
@@ -6464,7 +6515,8 @@ elements.quickEnrollmentForm?.addEventListener('submit', async (event) => {
   for (const row of selectedCourses) {
     const { course, tuitionAmount, firstClassDate } = row;
     const enrollmentId = `manual_enrollment_${safeFirebaseKey(course.id)}_${safeFirebaseKey(student.id)}_${Date.now()}`;
-    const originalAmount = Math.max(tuitionAmount, Math.round(parseNumber(course.defaultTuition)) || 21600);
+    const independentPrice = data.pricingMode === 'per_session' || examPricingCourse(course);
+    const originalAmount = independentPrice ? tuitionAmount : Math.max(tuitionAmount, Math.round(parseNumber(course.defaultTuition)) || 21600);
     const note = [packageNote, data.note].filter(Boolean).join('；');
     const enrollment = {
       id: enrollmentId, source: 'dailyEnrollment', createdAt: now, updatedAt: now,
@@ -6498,6 +6550,9 @@ elements.quickEnrollmentForm?.addEventListener('submit', async (event) => {
       id: nowId('audit'), entityType: 'dailyEnrollment', entityId: enrollment.id, action: 'create',
       summary: `入班 ${course.courseName}，${firstClassDate} 起計人數`, studentId: student.id, createdAt: now, user: auditUser()
     };
+    if (data.pricingMode === 'per_session') {
+      for (const target of [enrollment, receivable]) Object.assign(target, {billableSessions: row.billableSessions, entryUnitPrice: row.entryUnitPrice});
+    }
     enrollments.push(enrollment);
     receivables.push(receivable);
     membershipEvents.push(membershipEvent);
@@ -6506,8 +6561,8 @@ elements.quickEnrollmentForm?.addEventListener('submit', async (event) => {
   }
 
   const packageId = nowId('package');
-  const packageFields = {enrollmentPackageId:packageId, termPriceId:plan.rule?.id || ''};
-  for (const row of receivables) Object.assign(row,packageFields);
+  const packageFields = {enrollmentPackageId:packageId, termPriceId:plan.rule?.id || '', pricingMode:data.pricingMode};
+  for (const row of receivables) Object.assign(row,packageFields, ['per_session','manual'].includes(data.pricingMode) ? {enrollmentPackageId:row.enrollmentId} : {});
   const accounts=new Map(receivables.map(r=>[r.courseId,r]));
   for (const original of plan.prior) {
     const target=plan.targets.get(original.courseId);
@@ -6623,11 +6678,23 @@ elements.cleanPayrollMonth.addEventListener('change', () => {
   if (!elements.cleanPayrollMonth.value) elements.cleanPayrollMonth.value = currentMonthIso();
   refreshLedgerMonth();
 });
-elements.cleanPayrollTeacher.addEventListener('change', renderCleanPayrollLedger);
+elements.cleanPayrollTeacher.addEventListener('change', () => {
+  renderCleanPayrollLedger();
+  if (elements.cleanPayrollTeacher.value) elements.cleanPayrollRows.querySelector('[data-pending="true"]')?.click();
+});
 
 elements.cleanPayrollRows.addEventListener('click', (event) => {
   const button = event.target.closest('[data-review-ledger-class]');
   if (!button) return;
+  const teacher = button.closest('tr').cells[0].textContent.trim();
+  elements.cleanPayrollTeacher.value = teacher;
+  const classes = [...elements.cleanPayrollRows.querySelectorAll('[data-review-ledger-class]')]
+    .filter((item) => item.closest('tr').cells[0].textContent.trim() === teacher);
+  const remaining = classes.filter((item) => item !== button && item.dataset.pending === 'true').length;
+  document.querySelector('#payrollClassReviewPosition').textContent =
+    `第 ${classes.indexOf(button) + 1} / ${classes.length} 班・請依紙本點名單逐堂核對`;
+  document.querySelector('#finishPayrollClass').textContent = remaining ? '核對完成，下一班' : '核對完成，回老師月表';
+  document.querySelector('#reviewSaveFeedback').textContent = '';
   syncPayrollMonthFields(elements.cleanPayrollMonth.value);
   setActiveTab('payroll');
   document.querySelector('[data-panel="payroll"]').classList.add('single-class-review');
@@ -6635,7 +6702,12 @@ elements.cleanPayrollRows.addEventListener('click', (event) => {
     elements.cleanPayrollMonth.value, button.closest('tr').cells[0].textContent.trim(),
     button.parentElement.querySelector('strong').textContent
   ].join(' ｜ ');
+  const plan = state.courseSessionPlans[payrollSessionPlanKey(button.dataset.reviewLedgerClass, elements.cleanPayrollMonth.value)];
+  if (!plan?.sessions?.length) return;
+  elements.payrollCalcSessions.value = plan.sessions.length;
+  document.querySelector('#reviewMovementEditor').open = false;
   openPayrollRosterBlock(button.dataset.reviewLedgerClass);
+  document.querySelector('#reviewDateEditor').open = Boolean(payrollSessionPlanErrors().length);
   window.scrollTo(0, 0);
 });
 
@@ -6713,8 +6785,7 @@ document.querySelector('#clearTuitionForm')?.addEventListener('click', () => {
 elements.eventForm.addEventListener('submit', async (event) => {
   event.preventDefault();
   const data = Object.fromEntries(new FormData(elements.eventForm).entries());
-  await addMembershipEvent(data);
-  elements.eventForm.reset();
+  if (await addMembershipEvent(data)) elements.eventForm.reset();
 });
 
 elements.manualTermForm.addEventListener('submit', async (event) => {
@@ -7002,7 +7073,7 @@ elements.payrollSessionHeadcount.addEventListener('click', (event) => {
   const rows = payrollHeadcountRowsForBlock(block, elements.payrollCalcMonth.value, sessions);
   for (const row of rows) {
     const session = sessions.find((item) => Number(item.sessionNo) === Number(row.sessionNo));
-    if (!session) continue;
+    if (!session || (session.verifiedHeadcount != null && session.verifiedHeadcount !== '')) continue;
     const key = payrollSessionDraftKey(session);
     payrollSessionVerificationDraft[key] = {
       ...(payrollSessionVerificationDraft[key] || {}),
@@ -7028,20 +7099,39 @@ elements.payrollSessionHeadcount.addEventListener('change', (event) => {
   if (headcountInput) draft.verifiedHeadcount = headcountInput.value;
   if (noteInput) draft.verificationNote = noteInput.value.trim();
   payrollSessionVerificationDraft[key] = draft;
-  updatePayrollSessionSummary();
-  if (payrollPreview) {
+  updatePayrollSessionSummary(event.target.closest('tr'));
+  if (payrollPreview && !document.querySelector('.single-class-review')) {
     payrollPreview = buildPayrollPreview();
     renderPayrollPreview();
   }
 });
 
-elements.savePayrollSessionPlan.addEventListener('click', async () => {
+elements.savePayrollSessionPlan.addEventListener('click', () => saveClassReview(false));
+document.querySelector('#finishPayrollClass').addEventListener('click', () => saveClassReview(true));
+
+let savingClassReview = false;
+async function saveClassReview(advance) {
+  if (savingClassReview) return;
+  const feedback = document.querySelector('#reviewSaveFeedback');
   const block = selectedPayrollRosterBlock();
   const key = selectedPayrollSessionPlanKey();
   const sessions = currentPayrollSessionRows();
   const errors = payrollSessionPlanErrors();
   if (!block || !key || !sessions.length || errors.length) {
+    feedback.textContent = errors[0] || '請先設定上課日期。';
+    document.querySelector('#reviewDateEditor').open = true;
     updatePayrollSessionSummary();
+    return;
+  }
+  const reviewErrors = attendanceVerificationErrors(payrollAttendanceReviewRows(block, sessions),
+    { calendarChecked: elements.payrollCalendarChecked.checked });
+  if (advance && reviewErrors.length) {
+    feedback.textContent = reviewErrors[0];
+    const row = elements.payrollSessionHeadcount.querySelector('.attendance-row-error');
+    const count = row?.querySelector('.attendance-headcount-input');
+    const missing = !elements.payrollCalendarChecked.checked ? elements.payrollCalendarChecked
+      : count?.value === '' ? count : row?.querySelector('.attendance-note-input');
+    missing?.focus();
     return;
   }
   const record = {
@@ -7053,28 +7143,43 @@ elements.savePayrollSessionPlan.addEventListener('click', async () => {
     courseName: block.title || '',
     teacherName: elements.payrollCalcTeacher.value.trim() || block.teacherSheet,
     calendarChecked: elements.payrollCalendarChecked?.checked === true,
-    attendanceVerifiedAt: attendanceVerificationErrors(
-      payrollAttendanceReviewRows(block, sessions),
-      { calendarChecked: elements.payrollCalendarChecked?.checked === true }
-    ).length === 0 ? new Date().toISOString() : '',
+    attendanceVerifiedAt: reviewErrors.length === 0 ? new Date().toISOString() : '',
     sessions
   };
-  state.courseSessionPlans[key] = record;
-  updatePayrollSessionSummary();
-  saveState();
-  setCloudStatus('堂次日期與點名核對已儲存於本機');
-  if (payrollSettlement) {
-    payrollSettlement = buildPayrollSettlementData();
-    renderPayrollSettlement();
-  }
-  renderPayrollCloseCheck();
-  renderPayrollWorkflow();
+  savingClassReview = true;
+  const builder = document.querySelector('.payroll-builder');
+  builder.inert = true;
+  feedback.textContent = '儲存中…';
   try {
+    const uid = currentUser?.uid;
     await saveCloudRecord('courseSessionPlans', record, key);
+    if (currentUser?.uid !== uid) return;
+    state.courseSessionPlans[key] = record;
+    updatePayrollSessionSummary();
+    saveState();
+    if (!currentUser) setCloudStatus('堂次日期與點名核對已儲存於本機');
+    if (payrollSettlement) {
+      payrollSettlement = buildPayrollSettlementData();
+      renderPayrollSettlement();
+    }
+    renderPayrollCloseCheck();
+    renderPayrollWorkflow();
+    const focused = document.querySelector('.single-class-review') && selectedPayrollSessionPlanKey() === key;
+    if (focused) feedback.textContent = currentUser ? '本班已儲存到雲端。' : '本班已儲存在本機。';
+    if (focused && advance) {
+      setActiveTab('teacher-payroll-ledger');
+      const next = elements.cleanPayrollRows.querySelector('[data-pending="true"]');
+      if (next) next.click();
+      else window.scrollTo(0, 0);
+    }
   } catch (error) {
+    feedback.textContent = '雲端儲存失敗，請留在這班重試。';
     setCloudStatus(`雲端寫入失敗：${error.code || error.message}`);
+  } finally {
+    builder.inert = false;
+    savingClassReview = false;
   }
-});
+}
 
 elements.savePayrollEvent.addEventListener('click', async () => {
   const block = selectedPayrollRosterBlock();
@@ -7083,8 +7188,16 @@ elements.savePayrollEvent.addEventListener('click', async () => {
     setCloudStatus('請先選老師名單區塊並填學生');
     return;
   }
+  if (!elements.payrollEventDate.value && !/^[1-9]\d*$/.test(elements.payrollEventSessionNo.value.trim())) {
+    setCloudStatus('請填進退班生效日或堂次');
+    elements.payrollEventDate.focus();
+    return;
+  }
   const candidates = payrollStudentCandidates(studentNameValue, block.title || '');
-  await addMembershipEvent({
+  if (candidates.length > 1) { setCloudStatus('有同名學生，請從學生帳務確認身分後登記。'); return; }
+  const saved = await addMembershipEvent({
+    courseId: block.courseId || '',
+    rosterKey: block.key,
     courseName: block.title || '',
     month: elements.payrollCalcMonth.value || '',
     date: elements.payrollEventDate.value || '',
@@ -7094,6 +7207,7 @@ elements.savePayrollEvent.addEventListener('click', async () => {
     action: elements.payrollEventAction.value,
     note: elements.payrollEventNote.value.trim()
   });
+  if (!saved) return;
   elements.payrollEventStudent.value = '';
   elements.payrollEventDate.value = '';
   elements.payrollEventSessionNo.value = '';
@@ -8414,7 +8528,9 @@ function startSheetEnrollment(person,bill,period) {
     if (ids.some(v=>!v) || new Set(ids).size!==ids.length) throw Error('請逐科選擇不同的 APP 課程。');
     const cards=ids.map(id=>elements.quickEnrollmentCourses.querySelector('[data-quick-course-id="'+CSS.escape(id)+'"]'));
     if (cards.some(c=>!c || c.querySelector('[name=courseIds]').disabled)) throw Error('課程名單已更新，請重新查詢。');
-    const amounts=distributeAmount(bill.total,bill.subjects.map(s=>({weight:s.subtotal})));
+    const discounts = distributeAmountEven(bill.discount, bill.subjects);
+    const adjustments = distributeAmountEven(bill.other, bill.subjects);
+    const amounts = bill.subjects.map((subject, i) => ({amount: subject.subtotal - discounts[i].amount - adjustments[i].amount}));
     for (const c of elements.quickEnrollmentCourses.querySelectorAll('[data-quick-course-id]')) {
       c.querySelector('[name=courseIds]').checked=false;c.classList.remove('is-selected');
     }
@@ -8439,7 +8555,7 @@ function startSheetEnrollment(person,bill,period) {
       elements.quickEnrollmentPricingMode.value='manual';
       renderQuickEnrollmentPreview();
     }
-    message(box,bill.priorBase || bill.credit ? '有前期抵扣。請核對新科收入分攤，本次補繳金額已保留在備註。' : '已依各科小計比例試分攤，請核對各科收入與第一堂日期。');
+    message(box,bill.priorBase || bill.credit ? '有前期抵扣。請核對新科收入分攤，本次補繳金額已保留在備註。' : '已將核對表列出的優惠平分至各科，請核對科目金額與實際進班日。');
   }));
 }
 function matchesBillCourse(course, subject, tab) {
@@ -8570,7 +8686,7 @@ function addCalendarDraft(events,panel) {
   }
   const ordered = [...byDate.values()].sort((a,b)=>a.date.localeCompare(b.date)).map((row,i)=>({...row,sessionNo:i+1}));
   payrollSessionVerificationDraft = Object.fromEntries(ordered.map(row=>[payrollSessionDraftKey(row),{
-    courseTitle:row.courseTitle || '', hours:row.hours ?? null, verifiedHeadcount:row.verifiedHeadcount ?? '', verificationNote:row.verificationNote || ''
+    ...(row.termSessionNo ? {termSessionNo:row.termSessionNo} : {}), courseTitle:row.courseTitle || '', hours:row.hours ?? null, verifiedHeadcount:row.verifiedHeadcount ?? '', verificationNote:row.verificationNote || ''
   }]));
   elements.payrollSessionDates.value = sessionDatesToText(ordered);
   elements.payrollCalcSessions.value = ordered.length;
