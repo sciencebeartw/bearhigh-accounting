@@ -1657,3 +1657,23 @@ tr.is-selected td {
     grid-template-columns: 1fr;
   }
 }
+
+.payroll-class-action {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  flex-wrap: wrap;
+}
+
+#payrollClassReviewHeading,
+.single-class-review .payroll-context-selector,
+.single-class-review > .section-block,
+.single-class-review > .payroll-heading:first-child {
+  display: none;
+}
+
+.single-class-review #payrollClassReviewHeading {
+  display: flex;
+  flex-wrap: wrap;
+  margin-bottom: 1rem;
+}

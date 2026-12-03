@@ -2189,27 +2189,36 @@ function fillQuickEnrollmentStudent(studentId) {
 function renderCleanPayrollLedger() {
   if (!elements.cleanPayrollRows) return;
   const month = elements.cleanPayrollMonth.value || elements.payrollSettlementMonth.value || currentMonthIso();
-  const teachers = cleanTeacherRows().map((teacher) => teacher.name).filter(Boolean).sort((a, b) => a.localeCompare(b, 'zh-Hant'));
+  const settlement = activeMonthlySettlement(month);
+  const settings = { ...payrollSettlementSettings(), month };
+  const rows = settlement
+    ? (settlement.classes || []).filter((row) => parseNumber(row.sessionCount || row.hours) > 0)
+    : getTeacherRosterBlocks()
+      .filter((block) => state.courseSessionPlans[payrollSessionPlanKey(block.key, month)]?.sessions?.length)
+      .map((block) => buildPayrollSettlementClass(block, settings));
+  const isSnapshot = settlement && settlement !== payrollSettlement;
+  const teachers = [...new Set(rows.map((row) => row.teacherName).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'zh-Hant'));
   const selected = elements.cleanPayrollTeacher.value;
   elements.cleanPayrollTeacher.innerHTML = '<option value="">全部老師</option>' +
     teachers.map((teacher) => `<option value="${escapeHtml(teacher)}">${escapeHtml(teacher)}</option>`).join('');
   elements.cleanPayrollTeacher.value = teachers.includes(selected) ? selected : '';
-  const settlementRows = payrollSettlement?.month === month ? (payrollSettlement.classes || []) : [];
-  const archive = (state.payrollSettlements || []).find((settlement) => settlement.month === month);
-  const rows = settlementRows.length ? settlementRows : (archive?.classes || []);
   const visibleRows = rows.filter((row) => !elements.cleanPayrollTeacher.value || row.teacherName === elements.cleanPayrollTeacher.value);
   const visibleTeacherCount = new Set(visibleRows.map((row) => row.teacherName).filter(Boolean)).size;
   elements.cleanPayrollSummary.innerHTML = [
     summaryCell(`${month} 老師數`, visibleTeacherCount),
     summaryCell('課程列', visibleRows.length),
-    summaryCell('堂數 / 時數', visibleRows.reduce((sum, row) => sum + parseNumber(row.sessionCount || row.hours), 0)),
+    summaryCell('堂數', visibleRows.reduce((sum, row) => sum + parseNumber(row.sessionCount || row.hours), 0)),
     summaryCell('薪資小計', visibleRows.reduce((sum, row) => sum + parseNumber(row.total), 0))
-  ].join('') + (!rows.length ? '<div class="notice-line">尚未產生這個月份的薪資結算；請按右上角打開薪資計算工具，先補堂次與產生月底結算。</div>' : '');
+  ].join('') + (!rows.length ? '<div class="notice-line">這個月還沒有已排堂次的班級。可從「補堂次／詳細計算」新增本月上課日期。</div>' : '');
   elements.cleanPayrollRows.innerHTML = visibleRows.length
     ? visibleRows.map((row) => `
       <tr>
         <td><strong>${escapeHtml(row.teacherName || '')}</strong></td>
-        <td>${escapeHtml(row.courseName || row.className || '')}</td>
+        <td><div class="payroll-class-action">
+          <strong>${escapeHtml(row.printCourseName || row.courseName || row.className || '')}</strong>
+          ${!isSnapshot && row.rosterKey && state.courseSessionPlans[payrollSessionPlanKey(row.rosterKey, month)]?.sessions?.length
+            ? `<button type="button" class="ghost" data-review-ledger-class="${escapeHtml(row.rosterKey)}">處理核對</button>` : ''}
+        </div></td>
         <td class="money">${formatMoney(row.sessionCount || row.hours || 0)}</td>
         <td>${escapeHtml(row.headcountText || row.peopleText || row.studentCount || '')}</td>
         <td>${escapeHtml(row.methodLabel || row.ruleLabel || row.calcMethod || row.status || '')}</td>
@@ -5965,7 +5974,7 @@ function renderAll() {
   renderCleanStudentLedger();
   renderCleanTeacherLedger();
   renderCleanMovementLedger();
-  renderCleanPayrollLedger();
+  if (elements.cleanPayrollRows.closest('.panel').classList.contains('is-active')) renderCleanPayrollLedger();
   renderAllocationPreview();
   renderEvents();
   renderPayroll();
@@ -5991,6 +6000,8 @@ function renderAll() {
 }
 
 function setActiveTab(tabName) {
+  document.querySelector('[data-panel="payroll"]').classList.remove('single-class-review');
+  if (tabName === 'teacher-payroll-ledger') renderCleanPayrollLedger();
   elements.tabs.forEach((tab) => tab.classList.toggle('is-active', tab.dataset.tab === tabName));
   elements.panels.forEach((panel) => panel.classList.toggle('is-active', panel.dataset.panel === tabName));
   const primaryTabs = new Set(['monthly-workflow', 'student-ledger', 'teacher-course-ledger', 'teacher-payroll-ledger']);
@@ -6600,17 +6611,37 @@ document.querySelector('#openLegacyPayroll')?.addEventListener('click', () => {
   setActiveTab('payroll');
 });
 
-[
-  elements.cleanPayrollMonth,
-  elements.cleanPayrollTeacher
-].forEach((element) => {
-  const refreshCleanPayroll = () => {
-    if (element === elements.cleanPayrollMonth) syncPayrollMonthFields(elements.cleanPayrollMonth.value || currentMonthIso());
-    renderCleanPayrollLedger();
-    renderMonthlyWorkflow();
-  };
-  element?.addEventListener('input', refreshCleanPayroll);
-  element?.addEventListener('change', refreshCleanPayroll);
+function refreshLedgerMonth() {
+  const month = elements.cleanPayrollMonth.value;
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month) || month === elements.payrollSettlementMonth.value) return;
+  syncPayrollMonthFields(month);
+  renderCleanPayrollLedger();
+  renderMonthlyWorkflow();
+}
+elements.cleanPayrollMonth.addEventListener('input', refreshLedgerMonth);
+elements.cleanPayrollMonth.addEventListener('change', () => {
+  if (!elements.cleanPayrollMonth.value) elements.cleanPayrollMonth.value = currentMonthIso();
+  refreshLedgerMonth();
+});
+elements.cleanPayrollTeacher.addEventListener('change', renderCleanPayrollLedger);
+
+elements.cleanPayrollRows.addEventListener('click', (event) => {
+  const button = event.target.closest('[data-review-ledger-class]');
+  if (!button) return;
+  syncPayrollMonthFields(elements.cleanPayrollMonth.value);
+  setActiveTab('payroll');
+  document.querySelector('[data-panel="payroll"]').classList.add('single-class-review');
+  document.querySelector('#payrollClassReviewTitle').textContent = [
+    elements.cleanPayrollMonth.value, button.closest('tr').cells[0].textContent.trim(),
+    button.parentElement.querySelector('strong').textContent
+  ].join(' ｜ ');
+  openPayrollRosterBlock(button.dataset.reviewLedgerClass);
+  window.scrollTo(0, 0);
+});
+
+document.querySelector('#returnToPayrollLedger').addEventListener('click', () => {
+  setActiveTab('teacher-payroll-ledger');
+  window.scrollTo(0, 0);
 });
 
 elements.tuitionForm?.addEventListener('input', renderAllocationPreview);
@@ -6914,21 +6945,30 @@ function openPayrollRosterBlock(rosterKey) {
   if (!rosterKey) return;
   const month = elements.payrollSettlementMonth.value || elements.payrollCalcMonth.value || currentMonthIso();
   elements.payrollCalcMonth.value = month;
+  if (sessionPlanEditorKey !== payrollSessionPlanKey(rosterKey, month)) {
+    payrollPreview = null;
+    elements.payrollCalcAdjustment.value = '';
+    elements.payrollCalcNote.value = '';
+    elements.payrollEventStudent.value = '';
+    elements.payrollEventDate.value = '';
+    elements.payrollEventSessionNo.value = '';
+    elements.payrollEventNote.value = '';
+  }
   elements.payrollRosterBlock.value = rosterKey;
   const block = selectedPayrollRosterBlock();
-  if (block && !elements.payrollCalcTeacher.value.trim()) {
+  if (block) {
     elements.payrollCalcTeacher.value = block.teacherSheet || '';
   }
   if (block?.source === 'manualCourse') {
     elements.payrollCalcShare.value = block.defaultShare || '50';
     elements.payrollCalcFixedRate.value = block.defaultFixedRate || '';
   }
-  syncPayrollSessionPlanEditor();
-  updatePayrollSessionSummary();
-  renderPayrollQuickEvents();
-  renderPayrollCloseCheck();
-  renderPayrollWorkflow();
-  document.querySelector('.payroll-builder')?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  renderPayrollPreview();
+  if (!document.querySelector('.single-class-review')) {
+    renderPayrollCloseCheck();
+    renderPayrollWorkflow();
+    document.querySelector('.payroll-builder')?.scrollIntoView({ block: 'start' });
+  }
 }
 
 elements.payrollCloseRows.addEventListener('click', (event) => {

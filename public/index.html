@@ -11,7 +11,7 @@
     <link rel="apple-touch-icon" href="./accounting-touch-icon.png">
     <link rel="icon" type="image/png" sizes="192x192" href="./accounting-icon-192.png">
     <link rel="manifest" href="./accounting.webmanifest">
-    <link rel="stylesheet" href="./styles.css?v=20260805_payroll_review">
+    <link rel="stylesheet" href="./styles.css?v=20261203_teacher_review">
   </head>
   <body>
     <section class="login-gate" id="loginGate">
@@ -677,7 +677,7 @@
           <div class="section-heading">
             <div>
               <h2>老師薪資</h2>
-              <p class="muted">月底最後一步：選月份與老師，核對堂次、人數變化與目前可輸出的薪資表。</p>
+              <p class="muted">選月份和老師，再按班級旁的「處理核對」，逐堂確認日期、人數與進退班。</p>
             </div>
             <button class="primary" id="openLegacyPayroll" type="button">補堂次／詳細計算</button>
           </div>
@@ -939,12 +939,16 @@
           </div>
         </section>
 
+        <div class="section-heading" id="payrollClassReviewHeading">
+          <h2 id="payrollClassReviewTitle"></h2>
+          <button type="button" class="ghost" id="returnToPayrollLedger">返回老師的班級列表</button>
+        </div>
         <section class="form-grid payroll-builder">
-          <label>
+          <label class="payroll-context-selector">
             <span>試算月份</span>
             <input id="payrollCalcMonth" type="month">
           </label>
-          <label>
+          <label class="payroll-context-selector">
             <span>老師名單區塊</span>
             <select id="payrollRosterBlock">
               <option value="">請先載入匯入資料</option>
@@ -2032,6 +2036,6 @@
       </tr>
     </template>
 
-    <script type="module" src="./js/app.mjs?v=20261202_high_three_hours"></script>
+    <script type="module" src="./js/app.mjs?v=20261203_teacher_review"></script>
   </body>
 </html>
